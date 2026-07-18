@@ -1,0 +1,2005 @@
+from __future__ import annotations
+
+import os
+import shutil
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+TEST_DATA_DIR = Path("data/test-runtime")
+os.environ.setdefault("LOCAL_JOB_AGENT_DATA_DIR", str(TEST_DATA_DIR))
+
+from app.credibility.scoring import CredibilityInput, score_credibility
+from app.credibility.service import ensure_default_profile, update_default_source_type_weights
+from app.connectors import default_connector_registry
+from app.connectors.base import RawFetchResult
+from app.connectors.company_career import CompanyCareerConnector
+from app.connectors.documents import document_connector_status, extract_document_text, fetch_extracted_document
+from app.connectors.url import html_to_text
+from app.api.routes.connectors import list_connectors as list_connector_api
+from app.db.session import get_connection
+from app.db.init_db import init_db
+from app.evidence.service import delete_evidence, get_evidence_item, get_evidence_text, import_fetch_result, import_text_evidence, list_evidence, update_evidence_credibility
+from app.evidence.structured_import import import_structured_evidence_file
+from app.applications.service import apply_resume_optimization, create_application, create_application_event, generate_application_materials, generate_browser_assist, generate_resume_export, generate_resume_optimization, list_application_events, update_application_event
+from app.interview.service import create_interview_report_from_evidence, list_interview_reports
+from app.jobs.service import list_job_versions, list_jobs, parse_evidence_as_job
+from app.matching.service import analyze_match
+from app.memory.service import list_memory_items, update_memory_item, upsert_memory_item
+from app.preparation.service import create_preparation_report
+from app.schemas.applications import ApplicationCreateRequest, ApplicationEventCreateRequest, ApplicationEventUpdateRequest, ResumeOptimizationApplyRequest
+from app.rag.answer import evidence_search_answer
+from app.rag.settings import ensure_default_rag_settings, rebuild_default_rag_index, update_rag_settings
+from app.resumes.service import delete_resume, get_resume, get_resume_version_diff, import_resume, list_resume_facts, list_resume_versions, upsert_resume_fact
+from app.schemas.evidence import TextImportRequest
+from app.schemas.model_settings import ModelSettingsUpdate
+from app.schemas.memory import MemoryUpdateRequest, MemoryUpsertRequest
+from app.schemas.rag import RagSettingsUpdate
+from app.schemas.resumes import ResumeFactUpsertRequest, ResumeImportRequest
+from app.schemas.tasks import CompanyCareerTaskRequest, JobBoardSearchTaskRequest, UrlBatchTaskRequest
+from app.settings.model_settings import ensure_default_model_settings, update_default_model_settings
+from app.tasks.service import create_article_url_batch_task, create_company_career_task, create_interview_source_batch_task, create_job_board_batch_task, create_job_board_search_task, create_url_batch_task, get_task, recover_unfinished_tasks, rerun_task, run_url_batch_task
+from app.tasks.worker import run_worker_once
+
+
+def test_evidence_job_resume_match_and_search_flow() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    ensure_default_profile()
+
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Java后端开发",
+            text=(
+                "Java后端开发\n"
+                "岗位职责：负责服务端开发\n"
+                "岗位要求：本科，3年以上，熟悉Java Spring Boot MySQL Redis Docker\n"
+                "加分项：Kafka"
+            ),
+            source_url="https://example.com/jobs/java-backend",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="测试简历",
+            text="本科，2年Java后端经验，使用Spring Boot和MySQL做过订单系统，了解Redis。",
+        )
+    )
+
+    report = analyze_match(resume.id, job.id)
+    search = evidence_search_answer("Redis MySQL", limit=3)
+    report_search = evidence_search_answer("Match report interview_risks Kafka", limit=3)
+
+    assert evidence.source_url == "https://example.com/jobs/java-backend"
+    assert "Java" in job.skills
+    assert report.total_score > 0
+    assert report.evidence_item_id
+    assert any("Docker" in gap or "Kafka" in gap for gap in report.skill_gaps)
+    assert search["citations"]
+    assert any(
+        citation["source_url"] == "https://example.com/jobs/java-backend"
+        for citation in search["citations"]
+    )
+    assert "Match report" in report_search["answer"]
+    assert any(citation["evidence_item_id"] == report.evidence_item_id for citation in report_search["citations"])
+
+
+def test_resume_facts_confirmed_and_denied_guard_matching() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Guarded JD",
+            text="Backend Engineer\nRequirements: Python Redis Kafka",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Fact Resume",
+            text="Backend engineer with Python API experience.",
+        )
+    )
+
+    inferred_facts = list_resume_facts(resume.id, status="inferred")
+    upsert_resume_fact(resume.id, ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user"))
+    upsert_resume_fact(resume.id, ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"))
+    report = analyze_match(resume.id, job.id)
+
+    assert any(fact.value == "Python" for fact in inferred_facts)
+    assert any("Redis" in item for item in report.matched_evidence)
+    assert any("Kafka" in gap and "denied" in gap.lower() for gap in report.skill_gaps)
+    assert any("Denied facts" in item for item in report.recommendations)
+
+
+def test_resume_versions_track_import_and_fact_changes() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Versioned Resume",
+            text="Backend engineer with Python API experience.",
+        )
+    )
+    imported_versions = list_resume_versions(resume.id)
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user", note="cache project"),
+    )
+
+    versions = list_resume_versions(resume.id)
+
+    assert len(imported_versions) >= 1
+    assert imported_versions[-1].version_type == "imported"
+    assert len(versions) == len(imported_versions) + 1
+    assert versions[0].version_type == "fact_upsert"
+    assert versions[0].summary == "confirmed skill: Redis"
+    assert any(fact["value"] == "Redis" and fact["status"] == "confirmed" for fact in versions[0].facts)
+    assert versions[0].raw_text_hash == imported_versions[-1].raw_text_hash
+
+
+def test_resume_version_diff_tracks_fact_additions_and_status_changes() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Diff Resume",
+            text="Backend engineer with Python API experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user", note="cache project"),
+    )
+    versions_after_add = list_resume_versions(resume.id)
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="denied", source="user", note="user corrected this"),
+    )
+    versions_after_change = list_resume_versions(resume.id)
+
+    explicit_diff = get_resume_version_diff(
+        resume.id,
+        from_version_id=versions_after_add[0].id,
+        to_version_id=versions_after_change[0].id,
+    )
+    latest_diff = get_resume_version_diff(resume.id)
+
+    assert explicit_diff.fact_change_counts["changed"] == 1
+    assert explicit_diff.fact_changes[0].change_type == "changed"
+    assert explicit_diff.fact_changes[0].fact_type == "skill"
+    assert explicit_diff.fact_changes[0].value == "Redis"
+    assert explicit_diff.fact_changes[0].before["status"] == "confirmed"
+    assert explicit_diff.fact_changes[0].after["status"] == "denied"
+    assert latest_diff.from_version_id == explicit_diff.from_version_id
+    assert latest_diff.to_version_id == explicit_diff.to_version_id
+
+
+def test_credibility_scoring_prefers_url_and_snapshot() -> None:
+    score = score_credibility(
+        CredibilityInput(source_type="official_site", has_url=True, has_snapshot=True)
+    )
+    weak_score = score_credibility(
+        CredibilityInput(source_type="manual_text", has_url=False, has_snapshot=False)
+    )
+    assert score > weak_score
+
+
+def test_user_can_update_default_credibility_weights() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    profile = update_default_source_type_weights({"manual_text": 0.33, "job_board": 0.81})
+
+    assert profile["weights"]["source_type"]["manual_text"] == 0.33
+    assert profile["weights"]["source_type"]["job_board"] == 0.81
+
+    try:
+        update_default_source_type_weights({"unknown_source": 0.5})
+    except ValueError as exc:
+        assert "Unknown source type" in str(exc)
+    else:
+        raise AssertionError("unknown source type should be rejected")
+
+
+def test_cross_source_repetition_raises_base_credibility() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    import_text_evidence(
+        TextImportRequest(
+            title="Official backend JD",
+            text="Backend Engineer requirements include Python FastAPI Redis MySQL",
+            source_url="https://company.example/jobs/backend",
+            source_type="official_site",
+            item_type="job_post",
+        )
+    )
+    repeated = import_text_evidence(
+        TextImportRequest(
+            title="Job board backend JD",
+            text="Backend Engineer requirements include Python FastAPI Redis MySQL and Docker",
+            source_url="https://jobs.example/backend",
+            source_type="job_board",
+            item_type="job_post",
+        )
+    )
+    baseline = score_credibility(CredibilityInput(source_type="job_board", has_url=True, has_snapshot=True))
+
+    assert repeated.credibility_base > baseline
+    assert repeated.credibility_base <= 1
+
+
+def test_user_can_override_single_evidence_credibility() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="面经证据",
+            text="Redis MySQL 高频考点",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+    updated = update_evidence_credibility(evidence.id, 0.92)
+    search = evidence_search_answer("Redis", limit=1)
+
+    assert evidence.credibility_effective == evidence.credibility_base
+    assert updated.credibility_user == 0.92
+    assert updated.credibility_effective == 0.92
+    assert search["citations"][0]["credibility"] == 0.92
+
+    inherited = update_evidence_credibility(evidence.id, None)
+    assert inherited.credibility_user is None
+    assert inherited.credibility_effective == inherited.credibility_base
+
+
+def test_resume_facts_are_searchable_as_rag_chunks() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    resume = import_resume(
+        ResumeImportRequest(
+            name="RAG Fact Resume",
+            text="Backend engineer with Python experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(
+            fact_type="skill",
+            value="Kafka",
+            status="denied",
+            source="user",
+            note="User explicitly said they have not used Kafka.",
+        ),
+    )
+
+    answer = evidence_search_answer("Kafka denied guardrail", limit=3)
+
+    assert answer["citations"]
+    assert "Resume fact" in answer["answer"]
+    assert "do not claim" in answer["answer"]
+    assert any(citation["title"] == "Resume: RAG Fact Resume" for citation in answer["citations"])
+
+
+def test_evidence_and_job_list_filters_and_sorting() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    job_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Backend JD",
+            text="Acme Company Backend Engineer\nRequirements: Python FastAPI Redis",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    note_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Interview note",
+            text="Frontend interview note about React",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+    update_evidence_credibility(note_evidence.id, 0.95)
+    job = parse_evidence_as_job(job_evidence.id)
+
+    job_posts = list_evidence(item_type="job_post", query="Backend")
+    credible = list_evidence(min_credibility=0.9, sort="credibility_desc")
+    python_jobs = list_jobs(skill="Python", company="Acme")
+    frontend_jobs = list_jobs(skill="React")
+
+    assert [item.id for item in job_posts] == [job_evidence.id]
+    assert credible[0].id == note_evidence.id
+    assert [item.id for item in python_jobs] == [job.id]
+    assert frontend_jobs == []
+
+
+def test_evidence_import_dedupes_exact_same_hash_type_and_source() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    first = import_text_evidence(
+        TextImportRequest(
+            title="Duplicate JD first",
+            text="Same exact JD text with Redis",
+            source_url="https://example.com/jobs/dup",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    second = import_text_evidence(
+        TextImportRequest(
+            title="Duplicate JD second",
+            text="Same exact JD text with Redis",
+            source_url="https://example.com/jobs/dup",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    note = import_text_evidence(
+        TextImportRequest(
+            title="Same text as note",
+            text="Same exact JD text with Redis",
+            source_url="https://example.com/jobs/dup",
+            source_type="manual_text",
+            item_type="user_note",
+        )
+    )
+    conn = get_connection()
+    try:
+        artifact_count = conn.execute("SELECT COUNT(*) AS count FROM raw_artifacts").fetchone()["count"]
+        evidence_count = conn.execute("SELECT COUNT(*) AS count FROM evidence_items").fetchone()["count"]
+    finally:
+        conn.close()
+
+    assert second.id == first.id
+    assert second.artifact_id == first.artifact_id
+    assert note.id != first.id
+    assert artifact_count == 2
+    assert evidence_count == 2
+
+
+def test_job_parse_dedupes_by_source_url_and_tracks_versions() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    first_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Backend v1",
+            text="Acme Company Backend Engineer\nRequirements: Python Redis",
+            source_url="https://example.com/jobs/backend",
+            source_type="official_site",
+            item_type="job_post",
+        )
+    )
+    first_job = parse_evidence_as_job(first_evidence.id)
+    repeated_job = parse_evidence_as_job(first_evidence.id)
+    second_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Backend v2",
+            text="Acme Company Backend Engineer\nRequirements: Python Redis Kafka",
+            source_url="https://example.com/jobs/backend",
+            source_type="official_site",
+            item_type="job_post",
+        )
+    )
+
+    updated_job = parse_evidence_as_job(second_evidence.id)
+    versions = list_job_versions(updated_job.id)
+
+    assert repeated_job.id == first_job.id
+    assert updated_job.id == first_job.id
+    assert updated_job.status == "updated"
+    assert updated_job.evidence_item_id == second_evidence.id
+    assert len(list_jobs()) == 1
+    assert len(versions) == 2
+    assert {version.evidence_item_id for version in versions} == {first_evidence.id, second_evidence.id}
+    assert any("Kafka" in version.snapshot["skills"] for version in versions)
+
+
+def test_connector_registry_and_html_text_extraction() -> None:
+    registry = default_connector_registry()
+    names = {connector.name for connector in registry.list()}
+    text = html_to_text("<html><head><title>JD</title><script>bad()</script></head><body><h1>后端开发</h1><p>熟悉 Redis</p></body></html>")
+
+    assert {"manual_text", "url", "article_url", "job_board_url", "job_board_search", "interview_source_url", "company_career", "text_file", "pdf_file", "image_ocr"} <= names
+    assert "后端开发" in text
+    assert "Redis" in text
+    assert "bad()" not in text
+
+
+def test_connector_status_reports_optional_document_dependencies() -> None:
+    status_by_name = {item.name: item for item in list_connector_api().items}
+    pdf_status = document_connector_status("pdf_file")
+    image_status = document_connector_status("image_ocr")
+
+    assert status_by_name["url"].available is True
+    assert status_by_name["text_file"].available is True
+    assert status_by_name["pdf_file"].requirements == ["pypdf or PyPDF2"]
+    assert status_by_name["image_ocr"].requirements == ["Pillow", "pytesseract", "local Tesseract OCR binary"]
+    assert isinstance(pdf_status["available"], bool)
+    assert isinstance(image_status["available"], bool)
+    assert pdf_status["details"]
+    assert image_status["details"]
+
+
+def test_job_board_batch_task_uses_cautious_connector(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    registry = default_connector_registry()
+    connector = registry.get("job_board_url")
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="Job board Backend Engineer\nRequirements: Python FastAPI Redis",
+            source_url=ref.url,
+            source_type=self.source_type,
+            item_type="job_post",
+            metadata={"risk_control": "user_provided_url_only"},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.tasks.service.JobBoardConnector.fetch", fake_fetch)
+    else:
+        from app.tasks import service
+
+        service.JobBoardConnector.fetch = fake_fetch
+
+    task = create_job_board_batch_task(
+        UrlBatchTaskRequest(
+            name="Job board URL import",
+            urls=["https://jobs.example.test/123"],
+            parse_as_job=True,
+        )
+    )
+    evidence = list_evidence(limit=1)[0]
+
+    assert connector.source_type == "job_board"
+    assert connector.risk_level == "cautious"
+    assert task.connector_ids == ["job_board_url"]
+    assert task.status == "completed"
+    assert task.parsed_job_count == 1
+    assert evidence.source_url == "https://jobs.example.test/123"
+    conn = get_connection()
+    try:
+        artifact = conn.execute("SELECT * FROM raw_artifacts WHERE id = ?", (evidence.artifact_id,)).fetchone()
+        assert artifact["source_id"] == "source_job_board"
+    finally:
+        conn.close()
+
+
+def test_interview_source_batch_task_imports_and_structures_interview_evidence(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    registry = default_connector_registry()
+    connector = registry.get("interview_source_url")
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="Acme Backend interview\nQ: Redis cache consistency?\nQ: MySQL index design?",
+            source_url=ref.url,
+            source_type=self.source_type,
+            item_type="interview_exp",
+            metadata={"risk_control": "user_provided_url_only"},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.tasks.service.InterviewSourceConnector.fetch", fake_fetch)
+    else:
+        from app.tasks import service
+
+        service.InterviewSourceConnector.fetch = fake_fetch
+
+    task = create_interview_source_batch_task(
+        UrlBatchTaskRequest(
+            name="Interview source URL import",
+            urls=["https://forum.example.test/interview/redis"],
+            parse_as_job=True,
+        )
+    )
+    evidence = list_evidence(limit=1)[0]
+    conn = get_connection()
+    try:
+        artifact = conn.execute("SELECT * FROM raw_artifacts WHERE id = ?", (evidence.artifact_id,)).fetchone()
+        reports = conn.execute("SELECT * FROM interview_reports WHERE evidence_item_id = ?", (evidence.id,)).fetchall()
+        assert artifact["source_id"] == "source_forum_interview"
+        assert len(reports) == 1
+    finally:
+        conn.close()
+
+    assert connector.source_type == "forum_interview"
+    assert connector.risk_level == "cautious"
+    assert task.connector_ids == ["interview_source_url"]
+    assert task.status == "completed"
+    assert task.imported_count == 1
+    assert task.parsed_job_count == 0
+    assert task.query["item_type"] == "interview_exp"
+    assert task.query["parse_as_job"] is False
+    assert evidence.source_url == "https://forum.example.test/interview/redis"
+
+
+def test_article_url_batch_task_imports_user_provided_articles(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    registry = default_connector_registry()
+    connector = registry.get("article_url")
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="Recruiting article about Acme backend interview process and Redis written test.",
+            source_url=ref.url,
+            source_type=self.source_type,
+            item_type="user_note",
+            metadata={"connector": self.name, "import_policy": "user_provided_url_only"},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.tasks.service.ArticleUrlConnector.fetch", fake_fetch)
+    else:
+        from app.tasks import service
+
+        service.ArticleUrlConnector.fetch = fake_fetch
+
+    task = create_article_url_batch_task(
+        UrlBatchTaskRequest(
+            name="Article URL import",
+            urls=["https://mp.weixin.qq.com/s/example"],
+            parse_as_job=True,
+        )
+    )
+    evidence = list_evidence(limit=1)[0]
+
+    assert connector.source_type == "article"
+    assert connector.risk_level == "user_provided_public_article"
+    assert task.connector_ids == ["article_url"]
+    assert task.status == "completed"
+    assert task.imported_count == 1
+    assert task.parsed_job_count == 0
+    assert task.query["item_type"] == "user_note"
+    assert task.query["parse_as_job"] is False
+    assert evidence.item_type == "user_note"
+    assert evidence.source_url == "https://mp.weixin.qq.com/s/example"
+
+
+def test_url_batch_task_imports_and_parses_jobs(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="后端开发\n岗位要求：本科 熟悉 Python FastAPI PostgreSQL",
+            source_url=ref.url,
+            source_type="web_page",
+            item_type="job_post",
+            metadata={},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.tasks.service.UrlConnector.fetch", fake_fetch)
+    else:
+        from app.tasks import service
+
+        service.UrlConnector.fetch = fake_fetch
+
+    task = create_url_batch_task(
+        UrlBatchTaskRequest(
+            name="测试 URL 批量导入",
+            urls=["https://example.com/a", "https://example.com/a", "https://example.com/b"],
+            parse_as_job=True,
+        )
+    )
+
+    assert task.found_count == 2
+    assert task.imported_count == 2
+    assert task.parsed_job_count == 2
+    assert task.status == "completed"
+    assert all(item.job_post_id for item in task.items)
+
+
+def test_url_batch_task_can_be_created_pending_then_run(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="Backend Engineer\nRequirements: Python FastAPI Redis",
+            source_url=ref.url,
+            source_type="web_page",
+            item_type="job_post",
+            metadata={},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.tasks.service.UrlConnector.fetch", fake_fetch)
+    else:
+        from app.tasks import service
+
+        service.UrlConnector.fetch = fake_fetch
+
+    task = create_url_batch_task(
+        UrlBatchTaskRequest(
+            name="Pending URL task",
+            urls=["https://example.com/jobs/backend"],
+            parse_as_job=True,
+        ),
+        auto_run=False,
+    )
+
+    assert task.status == "pending"
+    assert task.imported_count == 0
+
+    run_url_batch_task(task.id)
+    updated = get_task(task.id)
+    assert updated.status == "completed"
+    assert updated.imported_count == 1
+    assert updated.parsed_job_count == 1
+
+
+def test_rerun_task_retries_only_unfinished_items(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    calls: dict[str, int] = {}
+
+    async def flaky_fetch(self, ref):
+        calls[ref.url] = calls.get(ref.url, 0) + 1
+        if ref.url.endswith("/b") and calls[ref.url] == 1:
+            raise ValueError("temporary failure")
+        return RawFetchResult(
+            title=ref.title,
+            text="Backend Engineer\nRequirements: Python Redis",
+            source_url=ref.url,
+            source_type="web_page",
+            item_type="job_post",
+            metadata={},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.tasks.service.UrlConnector.fetch", flaky_fetch)
+    else:
+        from app.tasks import service
+
+        service.UrlConnector.fetch = flaky_fetch
+
+    task = create_url_batch_task(
+        UrlBatchTaskRequest(
+            name="Retry URL task",
+            urls=["https://example.com/a", "https://example.com/b"],
+            parse_as_job=True,
+        )
+    )
+    rerun = rerun_task(task.id)
+
+    assert task.status == "partial_failed"
+    assert task.imported_count == 1
+    assert rerun.status == "completed"
+    assert rerun.imported_count == 2
+    assert rerun.parsed_job_count == 2
+    assert calls["https://example.com/a"] == 1
+    assert calls["https://example.com/b"] == 2
+
+
+def test_recover_unfinished_tasks_reruns_stale_running_items(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="Backend Engineer\nRequirements: Python FastAPI Redis",
+            source_url=ref.url,
+            source_type="web_page",
+            item_type="job_post",
+            metadata={},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.tasks.service.UrlConnector.fetch", fake_fetch)
+    else:
+        from app.tasks import service
+
+        service.UrlConnector.fetch = fake_fetch
+
+    task = create_url_batch_task(
+        UrlBatchTaskRequest(
+            name="Stale running task",
+            urls=["https://example.com/jobs/backend"],
+            parse_as_job=True,
+        ),
+        auto_run=False,
+    )
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE search_tasks SET status = 'running' WHERE id = ?", (task.id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    recovery = recover_unfinished_tasks(run_now=True)
+    recovered = get_task(task.id)
+
+    assert recovery.scheduled_count == 1
+    assert recovery.items[0].task_id == task.id
+    assert recovery.items[0].unfinished_count == 1
+    assert recovered.status == "completed"
+    assert recovered.imported_count == 1
+    assert recovered.parsed_job_count == 1
+
+
+def test_task_worker_once_recovers_unfinished_tasks(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="Backend Engineer\nRequirements: Python Redis",
+            source_url=ref.url,
+            source_type="web_page",
+            item_type="job_post",
+            metadata={},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.tasks.service.UrlConnector.fetch", fake_fetch)
+    else:
+        from app.tasks import service
+
+        service.UrlConnector.fetch = fake_fetch
+
+    task = create_url_batch_task(
+        UrlBatchTaskRequest(
+            name="Worker recovery task",
+            urls=["https://example.com/jobs/worker"],
+            parse_as_job=True,
+        ),
+        auto_run=False,
+    )
+
+    recovered_count = run_worker_once(limit=10)
+    recovered = get_task(task.id)
+
+    assert recovered_count == 1
+    assert recovered.status == "completed"
+    assert recovered.imported_count == 1
+
+
+def test_company_career_task_discovers_same_origin_jobs(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    index_html = """
+    <html><body>
+      <a href="/jobs/backend-engineer">Backend Engineer</a>
+      <a href="https://example.com/jobs/frontend-engineer">Frontend Engineer</a>
+      <a href="https://other.example.com/jobs/backend">Other backend</a>
+      <a href="/about">About</a>
+    </body></html>
+    """
+
+    def fake_fetch_html(self, url):
+        return index_html
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="Backend Engineer\nRequirements: Python FastAPI Redis MySQL",
+            source_url=ref.url,
+            source_type="web_page",
+            item_type="job_post",
+            metadata={},
+        )
+
+    if monkeypatch is not None:
+        monkeypatch.setattr(CompanyCareerConnector, "fetch_html", fake_fetch_html)
+        monkeypatch.setattr("app.connectors.company_career.UrlConnector.fetch", fake_fetch)
+    else:
+        CompanyCareerConnector.fetch_html = fake_fetch_html
+        from app.connectors import company_career
+
+        company_career.UrlConnector.fetch = fake_fetch
+
+    task = create_company_career_task(
+        CompanyCareerTaskRequest(
+            name="Company career test",
+            start_urls=["https://example.com/careers"],
+            keywords=["backend", "engineer"],
+            max_pages=10,
+            rate_limit_seconds=0,
+            parse_as_job=True,
+        )
+    )
+
+    assert task.connector_ids == ["company_career"]
+    assert task.found_count == 2
+    assert task.imported_count == 2
+    assert task.parsed_job_count == 2
+    assert all(item.source_url and item.source_url.startswith("https://example.com/jobs/") for item in task.items)
+    assert not any("other.example.com" in (item.source_url or "") for item in task.items)
+
+
+def test_job_board_search_task_discovers_public_listing_jobs() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    class JobBoardHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/search"):
+                body = b"""
+                <html><body>
+                  <a href="/jobs/backend-python">Backend Python Engineer</a>
+                  <a href="/jobs/frontend-react">Frontend React Engineer</a>
+                  <a href="/company/about">About us</a>
+                </body></html>
+                """
+            elif self.path == "/jobs/backend-python":
+                body = b"<html><body><h1>Backend Python Engineer</h1><p>Requirements: Python FastAPI Redis MySQL</p></body></html>"
+            elif self.path == "/jobs/frontend-react":
+                body = b"<html><body><h1>Frontend React Engineer</h1><p>Requirements: React TypeScript</p></body></html>"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), JobBoardHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        task = create_job_board_search_task(
+            JobBoardSearchTaskRequest(
+                name="Public listing search",
+                start_urls=[f"{base_url}/search?q=engineer"],
+                keywords=["engineer"],
+                max_results=5,
+                rate_limit_seconds=0,
+                parse_as_job=True,
+            )
+        )
+        jobs = list_jobs()
+
+        assert task.connector_ids == ["job_board_search"]
+        assert task.found_count == 2
+        assert task.imported_count == 2
+        assert task.parsed_job_count == 2
+        assert {job.source_url for job in jobs} == {f"{base_url}/jobs/backend-python", f"{base_url}/jobs/frontend-react"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_interview_report_extracts_stages_topics_and_questions() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="ByteDance backend interview",
+            text=(
+                "一面：项目深挖，问 Redis 缓存一致性？\n"
+                "二面：MySQL 索引和事务？\n"
+                "HR面：薪资沟通。\n"
+                "Q: 讲一下线程池参数？"
+            ),
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+    report = create_interview_report_from_evidence(evidence.id)
+    search = evidence_search_answer("Redis 缓存一致性", limit=2)
+
+    assert "一面" in report.stages
+    assert "二面" in report.stages
+    assert "缓存" in report.topics or "Redis" in report.topics
+    assert any("Redis" in question for question in report.questions)
+    assert report.confidence_score >= 0.75
+    assert search["citations"]
+
+
+def test_preparation_report_combines_match_and_interview_evidence() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    job_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Backend JD",
+            text="Backend Engineer\n岗位要求：熟悉 Python FastAPI PostgreSQL Redis Docker",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(job_evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Prep Resume",
+            text="Python backend developer. Built APIs with FastAPI and PostgreSQL.",
+        )
+    )
+    interview_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Backend interview evidence",
+            text="一面：项目深挖。Q: Redis 缓存一致性？Q: Docker 镜像构建流程？",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+    create_interview_report_from_evidence(interview_evidence.id)
+    prep = create_preparation_report(resume.id, job.id)
+
+    assert prep.focus_topics
+    assert prep.action_items
+    assert prep.citations
+    assert any("Redis" in item or "Docker" in item for item in prep.risk_items + prep.action_items + prep.focus_topics)
+
+
+def test_preparation_report_filters_explicit_other_company_interviews() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    job_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Company Backend Engineer",
+            text="Acme Company Backend Engineer\nRequirements: Python FastAPI Redis MySQL",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(job_evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Scoped Prep Resume",
+            text="Backend engineer with Python and FastAPI experience.",
+        )
+    )
+    target_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Company Backend interview",
+            text="Acme Company Backend interview\nQ: Redis cache consistency?\nQ: MySQL index design?",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+    other_evidence = import_text_evidence(
+        TextImportRequest(
+            title="Other Company Backend interview",
+            text="Other Company Backend interview\nQ: Redis cache consistency?\nQ: MySQL index design?",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+    create_interview_report_from_evidence(target_evidence.id)
+    create_interview_report_from_evidence(other_evidence.id)
+
+    prep = create_preparation_report(resume.id, job.id)
+    broad_prep = create_preparation_report(resume.id, job.id, interview_scope="broad_role")
+    citation_ids = {citation.evidence_item_id for citation in prep.citations}
+    broad_citation_ids = {citation.evidence_item_id for citation in broad_prep.citations}
+
+    assert target_evidence.id in citation_ids
+    assert other_evidence.id not in citation_ids
+    assert prep.scope["interview_scope"] == "strict"
+    assert target_evidence.id in broad_citation_ids
+    assert other_evidence.id in broad_citation_ids
+    assert broad_prep.scope["interview_scope"] == "broad_role"
+
+    try:
+        create_preparation_report(resume.id, job.id, interview_scope="invalid")
+    except ValueError as exc:
+        assert "interview_scope" in str(exc)
+    else:
+        raise AssertionError("invalid preparation scope should be rejected")
+
+
+def test_model_settings_enforce_local_privacy() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    defaults = ensure_default_model_settings()
+    updated = update_default_model_settings(
+        ModelSettingsUpdate(
+            provider="openai_compatible",
+            base_url="http://127.0.0.1:1234/v1",
+            model="local-chat",
+            embedding_model="local-embed",
+            local_only=True,
+            allow_remote_resume=True,
+            allow_remote_evidence=True,
+        )
+    )
+    remote_allowed = update_default_model_settings(
+        ModelSettingsUpdate(
+            provider="openai_compatible",
+            base_url="https://api.example.test/v1",
+            model="remote-chat",
+            embedding_model="remote-embed",
+            local_only=False,
+            allow_remote_resume=True,
+            allow_remote_evidence=True,
+        )
+    )
+
+    assert defaults["local_only"] is True
+    assert updated["local_only"] is True
+    assert updated["allow_remote_resume"] is False
+    assert updated["allow_remote_evidence"] is False
+    assert remote_allowed["allow_remote_resume"] is True
+    assert remote_allowed["allow_remote_evidence"] is True
+
+
+def test_application_tracker_generates_guarded_materials() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Backend Engineer",
+            text="Acme Backend Engineer\nRequirements: Python Redis Kafka MySQL",
+            source_url="https://example.com/jobs/backend",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Application Resume",
+            text="Backend engineer with Python and MySQL project experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user"),
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"),
+    )
+
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+    updated = generate_application_materials(application.id)
+
+    assert updated.status == "ready"
+    assert updated.source_url == "https://example.com/jobs/backend"
+    assert updated.materials.source_url == "https://example.com/jobs/backend"
+    assert any(fact["value"] == "Redis" for fact in updated.materials.confirmed_facts)
+    assert any(fact["value"] == "Kafka" for fact in updated.materials.denied_facts)
+    assert "Kafka" in updated.materials.do_not_claim
+    assert any("denied" in item.lower() for item in updated.materials.checklist)
+
+
+def test_local_memory_is_user_controlled_and_included_in_application_package() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Memory Backend Engineer",
+            text="Memory Backend Engineer\nRequirements: Python Redis",
+            source_url="https://example.com/jobs/memory",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(ResumeImportRequest(name="Memory Resume", text="Backend engineer with Python experience."))
+    active = upsert_memory_item(
+        MemoryUpsertRequest(
+            memory_type="constraint",
+            key="target_city",
+            value="Shanghai only",
+            source="user",
+            note="User prefers local roles.",
+        )
+    )
+    archived = upsert_memory_item(
+        MemoryUpsertRequest(memory_type="preference", key="old_preference", value="Archive me", source="user")
+    )
+    update_memory_item(archived.id, MemoryUpdateRequest(status="archived"))
+
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+    updated = generate_application_materials(application.id)
+    active_memory = list_memory_items()
+
+    assert [item.id for item in active_memory] == [active.id]
+    assert any(item["key"] == "target_city" and item["value"] == "Shanghai only" for item in updated.materials.user_memory)
+    assert all(item["key"] != "old_preference" for item in updated.materials.user_memory)
+
+
+def test_resume_export_uses_confirmed_facts_and_excludes_denied() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Platform Engineer",
+            text="Acme Platform Engineer\nRequirements: Python Redis Kafka Docker",
+            source_url="https://example.com/jobs/platform",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Export Resume",
+            text="Backend engineer. Python appears in parser output but is not user confirmed.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user", note="used in cache project"),
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"),
+    )
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+
+    export = generate_resume_export(application.id)
+
+    assert export.format == "markdown"
+    assert export.content_path.endswith(".md")
+    assert "Redis" in export.content_text
+    assert "used in cache project" in export.content_text
+    assert "## Do Not Claim\n- Kafka" in export.content_text
+    assert "- Python" in export.content_text
+    assert export.content_text.index("## Needs User Evidence Before Adding") < export.content_text.index("- Python")
+    assert "Python" in export.guardrails["excluded_inferred_facts"]
+    assert "Kafka" in export.guardrails["do_not_claim"]
+    assert export.guardrails["uses_only_confirmed_facts"] is True
+
+
+def test_resume_html_export_uses_same_guardrails_and_writes_html() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme HTML Export Engineer",
+            text="Acme HTML Export Engineer\nRequirements: Python Redis Kafka",
+            source_url="https://example.com/jobs/html-export",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="HTML Export Resume",
+            text="Backend engineer with Python API experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user", note="cache project"),
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"),
+    )
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+
+    export = generate_resume_export(application.id, export_format="html")
+
+    assert export.format == "html"
+    assert export.content_path.endswith(".html")
+    assert Path(export.content_path).exists()
+    assert "<!doctype html>" in export.content_text
+    assert "Generated only from user-confirmed facts" in export.content_text
+    assert "Redis" in export.content_text
+    assert "Kafka" in export.guardrails["do_not_claim"]
+    assert "Python" in export.guardrails["excluded_inferred_facts"]
+    assert export.guardrails["uses_only_confirmed_facts"] is True
+
+
+def test_resume_latex_export_uses_same_guardrails_and_escapes_tex() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme LaTeX Export Engineer",
+            text="Acme LaTeX Export Engineer\nRequirements: Python Redis Kafka",
+            source_url="https://example.com/jobs/latex_export?track=a_b&src=unit",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="LaTeX_Export Resume",
+            text="Backend engineer with Python API experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis_Cluster", status="confirmed", source="user", note="cache & queue project"),
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"),
+    )
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+
+    export = generate_resume_export(application.id, export_format="latex")
+
+    assert export.format == "latex"
+    assert export.content_path.endswith(".tex")
+    assert Path(export.content_path).exists()
+    assert "\\documentclass" in export.content_text
+    assert "Generated only from user-confirmed facts" in export.content_text
+    assert "LaTeX\\_Export Resume" in export.content_text
+    assert "Redis\\_Cluster" in export.content_text
+    assert "cache \\& queue project" in export.content_text
+    assert "a\\_b\\&src=unit" in export.content_text
+    assert "Kafka" in export.guardrails["do_not_claim"]
+    assert "Python" in export.guardrails["excluded_inferred_facts"]
+    assert export.guardrails["uses_only_confirmed_facts"] is True
+
+
+def test_resume_pdf_export_uses_html_source_and_optional_local_renderer(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme PDF Export Engineer",
+            text="Acme PDF Export Engineer\nRequirements: Python Redis Kafka",
+            source_url="https://example.com/jobs/pdf-export",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="PDF Export Resume",
+            text="Backend engineer with Python API experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user", note="cache project"),
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"),
+    )
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+
+    def fake_pdf_writer(html_content, output_path):
+        assert "<!doctype html>" in html_content
+        output_path.write_bytes(b"%PDF-1.4\n% local test pdf\n")
+
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.applications.service.write_pdf_file", fake_pdf_writer)
+    else:
+        from app.applications import service
+
+        service.write_pdf_file = fake_pdf_writer
+
+    export = generate_resume_export(application.id, export_format="pdf")
+
+    assert export.format == "pdf"
+    assert export.content_path.endswith(".pdf")
+    assert Path(export.content_path).read_bytes().startswith(b"%PDF-")
+    assert "<!doctype html>" in export.content_text
+    assert "Generated only from user-confirmed facts" in export.content_text
+    assert "Kafka" in export.guardrails["do_not_claim"]
+    assert "Python" in export.guardrails["excluded_inferred_facts"]
+    assert export.guardrails["uses_only_confirmed_facts"] is True
+
+
+def test_resume_optimization_splits_confirmed_unconfirmed_and_denied_claims() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Backend Optimization",
+            text="Acme Backend Engineer\nRequirements: Python Redis Kafka Docker",
+            source_url="https://example.com/jobs/optimization",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Optimization Resume",
+            text="Backend engineer with Python API experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user"),
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"),
+    )
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+
+    optimization = generate_resume_optimization(application.id)
+
+    assert any(item["text"] == "Redis" for item in optimization.direct_edits)
+    assert any(item["text"] == "Python" and item["action"] == "confirm_before_adding" for item in optimization.needs_confirmation)
+    assert any(item["text"] == "Docker" and item["action"] == "confirm_before_adding" for item in optimization.needs_confirmation)
+    assert any(item["text"] == "Kafka" and item["action"] == "do_not_add" for item in optimization.forbidden_claims)
+    assert optimization.guardrails["no_fabrication"] is True
+    assert optimization.guardrails["direct_edits_require_status"] == "confirmed"
+
+
+def test_resume_optimization_apply_requires_confirmation_and_updates_facts() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Apply Optimization",
+            text="Acme Apply Optimization Engineer\nRequirements: Python Redis Kafka Docker",
+            source_url="https://example.com/jobs/apply-optimization",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Apply Optimization Resume",
+            text="Backend engineer with Python API experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user"),
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"),
+    )
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+    optimization = generate_resume_optimization(application.id)
+    docker_index = next(index for index, item in enumerate(optimization.needs_confirmation) if item["text"] == "Docker")
+
+    applied = apply_resume_optimization(
+        optimization.id,
+        ResumeOptimizationApplyRequest(
+            items=[
+                {"source": "direct_edits", "index": 0},
+                {"source": "needs_confirmation", "index": docker_index, "status": "confirmed", "note": "User confirmed Docker project."},
+            ]
+        ),
+    )
+    facts = list_resume_facts(resume.id)
+    versions = list_resume_versions(resume.id)
+
+    assert applied.guardrails["requires_user_confirmation"] is True
+    assert applied.guardrails["forbidden_claims_never_applied"] is True
+    assert len(applied.applied_facts) == 1
+    assert applied.applied_facts[0]["value"] == "Docker"
+    assert any(item["reason"] == "only needs_confirmation items can be applied" for item in applied.skipped)
+    assert any(fact.value == "Docker" and fact.status == "confirmed" for fact in facts)
+    assert any(version.summary == "confirmed skill: Docker" for version in versions)
+    assert not any(fact.value == "Kafka" and fact.status == "confirmed" for fact in facts)
+
+
+def test_resume_delete_removes_resume_artifacts_and_detaches_applications() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Resume Delete JD",
+            text="Acme Resume Delete Engineer\nRequirements: Python Redis Kafka",
+            source_url="https://example.com/jobs/resume-delete",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Delete Resume",
+            text="Python backend engineer with Redis experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user"),
+    )
+    match = analyze_match(resume.id, job.id)
+    prep = create_preparation_report(resume.id, job.id, interview_scope="all")
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+    generate_application_materials(application.id)
+    export = generate_resume_export(application.id)
+    optimization = generate_resume_optimization(application.id)
+
+    conn = get_connection()
+    try:
+        resume_artifact_id = conn.execute("SELECT artifact_id FROM resumes WHERE id = ?", (resume.id,)).fetchone()["artifact_id"]
+        resume_evidence_id = conn.execute("SELECT id FROM evidence_items WHERE artifact_id = ?", (resume_artifact_id,)).fetchone()["id"]
+    finally:
+        conn.close()
+    raw_path = Path(get_evidence_text(resume_evidence_id, "raw").path)
+    snapshot_path = Path(get_evidence_text(resume_evidence_id, "snapshot").path)
+    match_evidence_id = match.evidence_item_id
+    assert match_evidence_id
+    match_raw_path = Path(get_evidence_text(match_evidence_id, "raw").path)
+    export_path = Path(export.content_path)
+
+    deleted = delete_resume(resume.id)
+
+    assert deleted.deleted is True
+    assert deleted.resume_id == resume.id
+    assert deleted.artifact_id == resume_artifact_id
+    assert not raw_path.exists()
+    assert not snapshot_path.exists()
+    assert not match_raw_path.exists()
+    assert not export_path.exists()
+    try:
+        get_resume(resume.id)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("deleted resume should not be readable")
+    try:
+        get_evidence_item(resume_evidence_id)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("deleted resume evidence should not be readable")
+
+    conn = get_connection()
+    try:
+        app_row = conn.execute("SELECT resume_id, materials_json FROM applications WHERE id = ?", (application.id,)).fetchone()
+        assert app_row is not None
+        assert app_row["resume_id"] is None
+        assert app_row["materials_json"] == "{}"
+        assert conn.execute("SELECT COUNT(*) AS count FROM resume_facts WHERE resume_id = ?", (resume.id,)).fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM match_reports WHERE id = ?", (match.id,)).fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM evidence_items WHERE id = ?", (match_evidence_id,)).fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM preparation_reports WHERE id = ?", (prep.id,)).fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM resume_exports WHERE id = ?", (export.id,)).fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM resume_optimization_reports WHERE id = ?", (optimization.id,)).fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM raw_artifacts WHERE id = ?", (resume_artifact_id,)).fetchone()["count"] == 0
+    finally:
+        conn.close()
+
+
+def test_application_events_track_manual_next_steps_and_reminders() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Application Events",
+            text="Acme Backend Engineer\nRequirements: Python Redis",
+            source_url="https://example.com/jobs/events",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id))
+
+    seeded = list_application_events(application.id)
+    reminder = create_application_event(
+        application.id,
+        ApplicationEventCreateRequest(
+            event_type="deadline",
+            title="Written test deadline",
+            note="Finish before Sunday night",
+            due_at="2026-08-01T20:00:00Z",
+        ),
+    )
+    updated = update_application_event(reminder.id, ApplicationEventUpdateRequest(status="done"))
+    open_items = list_application_events(application.id, include_done=False)
+
+    assert len(seeded) == 2
+    assert any(item.event_type == "open_source" and item.source_url == "https://example.com/jobs/events" for item in seeded)
+    assert any(item.event_type == "submit" for item in seeded)
+    assert reminder.due_at == "2026-08-01T20:00:00Z"
+    assert updated.status == "done"
+    assert reminder.id not in {item.id for item in open_items}
+
+
+def test_browser_assist_generates_manual_only_prefill_and_event() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Browser Assist",
+            text="Acme Browser Assist Engineer\nRequirements: Python Redis Kafka",
+            source_url="https://example.com/jobs/browser-assist",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Browser Assist Resume",
+            text="Backend engineer with Python experience.",
+        )
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Redis", status="confirmed", source="user"),
+    )
+    upsert_resume_fact(
+        resume.id,
+        ResumeFactUpsertRequest(fact_type="skill", value="Kafka", status="denied", source="user"),
+    )
+    application = create_application(ApplicationCreateRequest(job_post_id=job.id, resume_id=resume.id))
+
+    assist = generate_browser_assist(application.id)
+    events = list_application_events(application.id)
+
+    assert assist.source_url == "https://example.com/jobs/browser-assist"
+    assert any("No automatic submission" in item for item in assist.safety_guardrails)
+    assert any("Submit manually" in item for item in assist.manual_steps)
+    assert "skill: Redis" in assist.prefill_notes
+    assert "Kafka" in assist.prefill_notes
+    assert any(event.id in assist.event_ids and event.event_type == "note" for event in events)
+
+
+def test_document_text_extraction_for_text_and_html() -> None:
+    text, text_connector = extract_document_text("note.md", b"# JD\nRedis")
+    html, html_connector = extract_document_text(
+        "page.html",
+        b"<html><body><h1>JD</h1><script>bad()</script><p>MySQL</p></body></html>",
+    )
+
+    assert text == "# JD\nRedis"
+    assert text_connector == "text_file"
+    assert "JD" in html
+    assert "MySQL" in html
+    assert "bad()" not in html
+    assert html_connector == "text_file"
+
+
+def test_document_pdf_and_image_import_paths(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    from app.connectors import documents
+
+    def fake_pdf(raw):
+        return "PDF Backend JD requires Python Redis"
+
+    def fake_image(raw):
+        return "Screenshot interview asks MySQL index"
+
+    if monkeypatch is not None:
+        monkeypatch.setattr(documents, "extract_pdf_text", fake_pdf)
+        monkeypatch.setattr(documents, "extract_image_text", fake_image)
+    else:
+        documents.extract_pdf_text = fake_pdf
+        documents.extract_image_text = fake_image
+
+    pdf_text, pdf_connector = documents.extract_document_text("job.pdf", b"%PDF")
+    image_text, image_connector = documents.extract_document_text("interview.png", b"PNG")
+
+    assert pdf_connector == "pdf_file"
+    assert image_connector == "image_ocr"
+
+    import asyncio
+
+    pdf_result = asyncio.run(fetch_extracted_document("job.pdf", pdf_text, pdf_connector, "job_post"))
+    image_result = asyncio.run(fetch_extracted_document("interview.png", image_text, image_connector, "interview_exp"))
+    pdf_evidence = import_fetch_result(pdf_result)
+    image_evidence = import_fetch_result(image_result)
+
+    assert pdf_evidence.item_type == "job_post"
+    assert "Python" in pdf_evidence.body_text
+    assert image_evidence.item_type == "interview_exp"
+    assert "MySQL" in image_evidence.body_text
+
+
+def test_structured_json_import_creates_job_evidence_and_posts() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    payload = json.dumps(
+        [
+            {
+                "title": "Backend Engineer",
+                "company": "Acme",
+                "source_url": "https://example.com/jobs/backend",
+                "source_type": "job_board",
+                "requirements": "Python FastAPI Redis",
+                "responsibilities": "Build backend services",
+            }
+        ]
+    ).encode("utf-8")
+
+    result = import_structured_evidence_file("jobs.json", payload, default_item_type="job_post", parse_as_job=True)
+    jobs = list_jobs()
+
+    assert result.imported_count == 1
+    assert result.parsed_job_count == 1
+    assert result.errors == []
+    assert result.items[0].source_url == "https://example.com/jobs/backend"
+    assert jobs[0].title == "Backend Engineer"
+    assert "Python" in jobs[0].skills
+
+
+def test_structured_csv_import_creates_interview_reports() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    payload = (
+        "title,company,role,questions,source_url,item_type\n"
+        "Acme Company backend interview,Acme Company,Backend Engineer,Q: Redis cache consistency? Q: MySQL index?,https://example.com/interview,interview_exp\n"
+    ).encode("utf-8")
+
+    result = import_structured_evidence_file("interviews.csv", payload, default_item_type="interview_exp", parse_as_job=False)
+    reports = list_interview_reports()
+
+    assert result.imported_count == 1
+    assert result.parsed_job_count == 0
+    assert result.items[0].item_type == "interview_exp"
+    assert reports[0].company and "Acme" in reports[0].company
+    assert any("Redis" in question for question in reports[0].questions)
+
+
+def test_evidence_raw_and_snapshot_text_are_readable() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Raw snapshot test",
+            text="Original JD text with Redis",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+
+    raw = get_evidence_text(evidence.id, "raw")
+    snapshot = get_evidence_text(evidence.id, "snapshot")
+
+    assert raw.text == "Original JD text with Redis"
+    assert snapshot.text == raw.text
+    assert raw.kind == "raw"
+    assert snapshot.kind == "snapshot"
+
+    try:
+        get_evidence_text(evidence.id, "other")
+    except ValueError as exc:
+        assert "raw or snapshot" in str(exc)
+    else:
+        raise AssertionError("invalid evidence text kind should be rejected")
+
+
+def test_evidence_delete_removes_artifact_snapshot_and_derived_job() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Delete me JD",
+            text="Delete me Backend Engineer\nRequirements: Python Redis",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    raw_path = Path(get_evidence_text(evidence.id, "raw").path)
+    snapshot_path = Path(get_evidence_text(evidence.id, "snapshot").path)
+
+    deleted = delete_evidence(evidence.id)
+
+    assert deleted.deleted is True
+    assert deleted.evidence_id == evidence.id
+    assert deleted.artifact_id == evidence.artifact_id
+    assert not raw_path.exists()
+    assert not snapshot_path.exists()
+    assert list_jobs() == []
+    try:
+        get_evidence_item(evidence.id)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("deleted evidence should not be readable")
+
+    conn = get_connection()
+    try:
+        assert conn.execute("SELECT COUNT(*) AS count FROM raw_artifacts").fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM source_snapshots").fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM evidence_chunks").fetchone()["count"] == 0
+        assert conn.execute("SELECT COUNT(*) AS count FROM job_posts WHERE id = ?", (job.id,)).fetchone()["count"] == 0
+    finally:
+        conn.close()
+
+
+def test_evidence_delete_rejects_resume_backed_evidence() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    resume = import_resume(
+        ResumeImportRequest(
+            name="Protected Resume",
+            text="Python backend engineer with Redis experience.",
+        )
+    )
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM evidence_items WHERE artifact_id = ?",
+            (conn.execute("SELECT artifact_id FROM resumes WHERE id = ?", (resume.id,)).fetchone()["artifact_id"],),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    try:
+        delete_evidence(row["id"])
+    except ValueError as exc:
+        assert "backs a resume" in str(exc)
+    else:
+        raise AssertionError("resume-backed evidence delete should be rejected")
+
+
+def test_rag_settings_index_and_adapter_fallback() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    initial = ensure_default_rag_settings()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="RAG adapter test",
+            text="Redis cache consistency and MySQL index design",
+            source_type="manual_text",
+            item_type="interview_exp",
+        )
+    )
+    rebuilt = rebuild_default_rag_index()
+    lexical_answer = evidence_search_answer("Redis MySQL", limit=5)
+    hybrid = update_rag_settings(
+        RagSettingsUpdate(
+            retriever="hybrid",
+            vector_store="qdrant",
+            embedding_provider="ollama",
+            embedding_model="local-embed",
+            top_k=3,
+            min_score=0,
+        )
+    )
+    hybrid_answer = evidence_search_answer("Redis MySQL", limit=5)
+
+    assert initial.settings.retriever == "lexical"
+    assert rebuilt.index.chunk_count >= 1
+    assert evidence.id in {citation["evidence_item_id"] for citation in lexical_answer["citations"]}
+    assert lexical_answer["retriever"] == "lexical"
+    assert hybrid.settings.retriever == "hybrid"
+    assert hybrid.index.status == "pending_adapter"
+    assert hybrid_answer["retriever"] == "hybrid"
+    assert len(hybrid_answer["citations"]) <= 3
+
+
+def test_rag_answer_downgrades_low_credibility_evidence() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Low credibility interview note",
+            text="Redis cache consistency written test detail from an unverified note.",
+            source_type="manual_text",
+            item_type="interview_exp",
+        )
+    )
+    update_evidence_credibility(evidence.id, 0.31)
+
+    answer = evidence_search_answer("Redis cache consistency", limit=5)
+
+    assert answer["low_confidence"] is True
+    assert answer["answer"].startswith("Low-confidence local evidence only")
+    assert "confirmed conclusion" in answer["answer"]
+    assert answer["citations"][0]["evidence_item_id"] == evidence.id
+    assert answer["citations"][0]["credibility"] == 0.31
+
+
+def test_sqlite_vector_rag_index_and_retrieval() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="SQLite vector RAG",
+            text="Redis cache consistency and MySQL transaction isolation",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+
+    vector_status = update_rag_settings(
+        RagSettingsUpdate(
+            retriever="vector",
+            vector_store="sqlite",
+            embedding_provider="local_hash",
+            embedding_model="local-hash-v1",
+            top_k=5,
+            min_score=0,
+        )
+    )
+    vector_answer = evidence_search_answer("Redis MySQL", limit=5)
+
+    conn = get_connection()
+    try:
+        embedding_count = conn.execute("SELECT COUNT(*) AS count FROM rag_embeddings").fetchone()["count"]
+    finally:
+        conn.close()
+
+    assert vector_status.index.status == "ready"
+    assert vector_status.index.metadata["fallback"] is False
+    assert vector_status.index.metadata["indexed_chunk_count"] == embedding_count
+    assert embedding_count >= 1
+    assert vector_answer["retriever"] == "vector"
+    assert vector_answer["citations"][0]["evidence_item_id"] == evidence.id
+
+    hybrid_status = update_rag_settings(
+        RagSettingsUpdate(
+            retriever="hybrid",
+            vector_store="sqlite",
+            embedding_provider="local_hash",
+            embedding_model="local-hash-v1",
+            top_k=5,
+            min_score=0,
+        )
+    )
+    hybrid_answer = evidence_search_answer("transaction Redis", limit=5)
+
+    assert hybrid_status.index.status == "ready"
+    assert hybrid_answer["retriever"] == "hybrid"
+    assert hybrid_answer["citations"][0]["evidence_item_id"] == evidence.id
+
+
+def test_sqlite_vector_rag_can_use_ollama_embedding_endpoint() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Ollama vector RAG",
+            text="Redis cache consistency and MySQL transaction isolation",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+
+    class MockOllamaEmbeddingHandler(BaseHTTPRequestHandler):
+        requests: list[dict] = []
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            self.__class__.requests.append({"path": self.path, "body": body})
+            payload = json.dumps({"embedding": [1.0, 0.0, 0.0]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), MockOllamaEmbeddingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        update_default_model_settings(
+            ModelSettingsUpdate(
+                provider="ollama",
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                model="qwen2.5",
+                embedding_model="mock-embed",
+                local_only=True,
+            )
+        )
+        status = update_rag_settings(
+            RagSettingsUpdate(
+                retriever="vector",
+                vector_store="sqlite",
+                embedding_provider="ollama",
+                embedding_model="mock-embed",
+                top_k=5,
+                min_score=0,
+            )
+        )
+        answer = evidence_search_answer("Redis cache", limit=5)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert status.index.status == "ready"
+    assert status.index.metadata["embedding_provider"] == "ollama"
+    assert status.index.metadata["embedding_model"] == "mock-embed"
+    assert status.index.metadata["dimensions"] == 3
+    assert status.index.metadata["indexed_chunk_count"] >= 1
+    assert answer["retriever"] == "vector"
+    assert answer["citations"][0]["evidence_item_id"] == evidence.id
+    assert any(item["path"] == "/api/embeddings" for item in MockOllamaEmbeddingHandler.requests)
+    assert any(item["body"]["model"] == "mock-embed" for item in MockOllamaEmbeddingHandler.requests)
+
+
+def test_remote_embedding_endpoint_requires_remote_evidence_permission() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    import_text_evidence(
+        TextImportRequest(
+            title="Remote embedding guard",
+            text="Redis cache consistency and MySQL transaction isolation",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+    update_default_model_settings(
+        ModelSettingsUpdate(
+            provider="openai_compatible",
+            base_url="https://api.example.com",
+            model="qwen2.5",
+            embedding_model="remote-embed",
+            local_only=False,
+            allow_remote_evidence=False,
+        )
+    )
+
+    status = update_rag_settings(
+        RagSettingsUpdate(
+            retriever="vector",
+            vector_store="sqlite",
+            embedding_provider="openai_compatible",
+            embedding_model="remote-embed",
+            top_k=5,
+            min_score=0,
+        )
+    )
+
+    assert status.index.status == "embedding_error"
+    assert status.index.metadata["fallback"] is True
+    assert "allow_remote_evidence" in status.index.metadata["error"]

@@ -1,0 +1,40 @@
+[project]
+name = "local-job-agent-backend"
+version = "0.1.0"
+description = "Local-first job intelligence agent backend"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.111.0",
+  "uvicorn[standard]>=0.30.0",
+  "pydantic>=2.7.0",
+  "python-multipart>=0.0.9",
+]
+
+[project.scripts]
+local-job-agent-worker = "app.tasks.worker:main"
+
+[project.optional-dependencies]
+pdf = [
+  "pypdf>=5.0.0",
+]
+ocr = [
+  "Pillow>=10.4.0",
+  "pytesseract>=0.3.13",
+]
+pdf-export = [
+  "weasyprint>=62.0",
+]
+all-extractors = [
+  "pypdf>=5.0.0",
+  "Pillow>=10.4.0",
+  "pytesseract>=0.3.13",
+  "weasyprint>=62.0",
+]
+dev = [
+  "pytest>=8.2.0",
+  "httpx>=0.27.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

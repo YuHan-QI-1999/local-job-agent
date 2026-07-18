@@ -1,0 +1,266 @@
+# Implementation Status
+
+This file tracks concrete MVP progress against `docs/PROJECT_DESIGN.md`.
+
+## Current Slice
+
+Implemented a runnable local-first skeleton:
+
+- FastAPI backend.
+- SQLite schema for sources, raw artifacts, snapshots, evidence items, chunks, job posts, job post versions, resumes, resume versions, resume facts, match reports, credibility profiles, model settings, RAG settings, RAG index status, search tasks, interview reports, preparation reports, and user memory items.
+- Local artifact and snapshot file storage.
+- Evidence import performs exact hash deduplication by content hash, item type, and source URL.
+- Evidence raw text and snapshot text preview endpoints.
+- Evidence delete API removes the evidence item, chunks, raw artifact, snapshot records, local raw/snapshot files, derived job/interview records, and job-linked application artifacts; resume-backed evidence is handled by the dedicated resume delete flow.
+- Manual text evidence import.
+- Basic evidence chunking.
+- Deterministic JD parsing into `JobPost`.
+- Job parsing deduplicates stable source URLs into one `JobPost`, updates `last_seen_at/status`, and records content changes in `job_post_versions`.
+- Job versions API exposes version snapshots, source evidence IDs, content hashes, and observed times for traceability.
+- Deterministic resume parsing into a simple profile.
+- Deterministic resume-to-job gap analysis.
+- Match reports are persisted as low-trust local `match_report` evidence so RAG can retrieve gap, risk, and recommendation summaries with local citations.
+- Resume facts API with `inferred`, `confirmed`, and `denied` statuses.
+- Resume import seeds inferred skill facts from the parser.
+- Resume fact upserts sync confirmed/inferred/denied facts into derived evidence chunks so RAG can retrieve user-confirmed facts and denied-fact guardrails with resume citations.
+- Resume versions track initial imports and fact upserts with raw-text hashes, profile snapshots, fact snapshots, and summaries.
+- Resume versions API exposes local version history for review and traceability.
+- Resume version diff API compares profile fields and resume facts between two versions, grouping fact changes into added, removed, and changed items.
+- Structured local memory API stores user preferences, constraints, facts, strategy notes, and notes as active or archived user-controlled records.
+- Matching treats confirmed skills as usable evidence and denied skills as hard guardrails.
+- Connector base interfaces and registry with `manual_text`.
+- URL connector for public single-page imports.
+- Article URL connector for user-provided public article links, including WeChat-style article URLs when normal HTML extraction works.
+- Cautious job board URL connector example for user-provided job posting URLs only.
+- Cautious job board search connector example for user-provided public listing/search URLs; it extracts same-origin likely job links with keyword filtering and max-result limits.
+- Cautious interview/community source URL connector example for user-provided interview/written-test URLs only.
+- Company career connector for limited same-origin public career page discovery.
+- Text file connector for `.txt`, `.md`, `.markdown`, `.html`, and `.htm` imports.
+- PDF file connector and image OCR connector are exposed in the connector registry.
+- File upload accepts `.pdf` and common image formats; extraction uses optional local dependencies when installed.
+- Structured JSON/CSV import accepts user-provided records, preserves per-record source URLs, creates local evidence/snapshots, and can parse job posts or interview reports.
+- Connector API reports local optional dependency availability for PDF extraction and image OCR.
+- Frontend connector list shows whether PDF/OCR dependencies are available and what is missing.
+- Backend packaging defines optional extractor/export extras: `pdf`, `ocr`, `pdf-export`, and `all-extractors`.
+- Chinese README documents backend/frontend setup, optional PDF/OCR/PDF-export dependencies, Tesseract requirement, dev dependencies, local data paths, task worker usage, batch job discovery workflows, and external embedding endpoints.
+- `THIRD_PARTY.md` documents runtime dependencies and both batches of local reference projects; no third-party source code is currently copied into the project.
+- Search task schema and local task service for batch URL imports.
+- Batch URL task execution that imports each URL as evidence and parses job posts.
+- Article URL batch task execution that imports user-provided public article links as `article` source evidence without auto-parsing them as jobs.
+- Job board URL batch task execution that imports user-provided platform/job-board URLs as `job_board` evidence and parses job posts.
+- Job board listing/search task execution that discovers likely job links from user-provided public listing pages, imports each discovered job as `job_board` evidence, and parses job posts.
+- Interview source URL batch task execution that imports user-provided community/interview URLs as `forum_interview` evidence and structures interview reports.
+- Company career discovery task with user-provided entry URLs, keyword filtering, max page limit, same-origin guardrail, and rate limiting.
+- Task APIs create pending tasks and run imports in FastAPI background tasks so requests return immediately.
+- Search tasks can be rerun explicitly; rerun resets only unfinished/failed items and preserves completed item evidence.
+- Search tasks can be recovered in bulk when pending/running/failed/partial_failed tasks still have unfinished items, reusing the same unfinished-only rerun path.
+- Local task worker CLI can run one recovery pass or loop periodically to recover unfinished batch imports after interrupted local runs.
+- Credibility scoring defaults and default profile API.
+- Credibility scoring includes a capped cross-source repetition boost when similar evidence appears across independent source types.
+- User-editable default source-type credibility weights.
+- Per-evidence credibility override with effective credibility shown in API, UI, and citations.
+- Evidence list filtering/sorting by keyword, item type, source type, effective credibility, and created/title order.
+- Job list filtering/sorting by keyword, company, city, skill, title, and first-seen order.
+- Interview evidence parser and persisted interview reports.
+- Interview report extraction for stages, topics, questions, role/company hints, and confidence score.
+- Preparation reports that combine resume-job gap analysis with interview evidence.
+- Evidence-grounded preparation focus topics, risk items, action items, and citations.
+- Preparation report generation filters interview evidence by explicit company/role scope when available.
+- Preparation report generation supports user-selected interview evidence scope: `strict`, `broad_role`, or `all`, and persists the chosen scope metadata.
+- Application tracker schema and API for local application records, status updates, notes, source links, and persisted material packages.
+- Application material package generation that combines selected job, selected resume, confirmed facts, denied facts, match gaps, source URL, and a submission checklist.
+- Application material packages include active local memory as context without converting memory into resume claims.
+- Application packages treat denied resume facts as guardrails and expose required denied skills as `do_not_claim` instead of resume optimization input.
+- Resume export schema and API for local Markdown, HTML, LaTeX, and PDF draft records tied to an application, resume, and job.
+- Resume draft export writes Markdown, HTML, `.tex` LaTeX, or optional local PDF files into `data/exports` and stores the generated source content plus guardrails in SQLite.
+- Resume draft export uses only user-confirmed facts as claimable material, lists inferred facts as excluded, and lists denied required skills as `do_not_claim`.
+- LaTeX resume draft export escapes TeX special characters and does not require a local TeX compiler for MVP generation.
+- PDF resume draft export uses the guarded HTML source and requires local WeasyPrint or `wkhtmltopdf`; it fails with a clear local dependency message otherwise.
+- Resume optimization report schema and API tied to an application, resume, and job.
+- Resume optimization splits suggestions into `direct_edits`, `needs_confirmation`, and `forbidden_claims` according to confirmed/inferred/denied fact status.
+- Resume optimization reports persist no-fabrication guardrails and source URL metadata in SQLite.
+- Resume optimization apply API turns user-selected `needs_confirmation` suggestions into confirmed resume facts and rejects direct/forbidden automatic application.
+- Resume delete API removes resume facts, match/preparation reports, resume exports, optimization reports, resume evidence, raw/snapshot files, and export files, while preserving application records and detaching their resume/material package references.
+- Application event/reminder schema and API for manual next steps, source-link opening tasks, deadlines, written tests, interviews, follow-ups, and notes.
+- New application records seed safe manual next-step events: open the original source link and submit manually after reviewing the package.
+- Application events support `todo`, `done`, and `skipped` statuses with optional due time and source URL, without automating form submission.
+- Browser-assist API generates manual-only source-opening steps, local prefill notes, safety guardrails, and a local note event without submitting or filling external forms.
+- JD and interview parsers include basic English company and role extraction for mixed-language evidence.
+- Model and privacy settings API with local-first defaults.
+- Local-only mode forces remote resume/evidence processing flags off at the service layer.
+- Lexical local retrieval with citations.
+- RAG can retrieve resume fact chunks, including denied-fact guardrails, through the resume evidence citation.
+- RAG can retrieve match report evidence chunks for prior gap/risk/recommendation summaries.
+- RAG answers return an insufficient-evidence response when no local chunk supports a query and downgrade low-credibility-only evidence to verification leads instead of confirmed conclusions.
+- RAG adapter boundary with persisted retriever/vector-store settings, index status, and reindex API.
+- SQLite vector RAG backend stores embeddings in `rag_embeddings`.
+- Vector and hybrid retriever modes run locally with `vector_store=sqlite` and `embedding_provider=local_hash`.
+- SQLite vector RAG can also use user-configured Ollama, LM Studio, or OpenAI-compatible embedding endpoints.
+- Remote embedding endpoints are blocked for evidence chunks unless `allow_remote_evidence` is explicitly enabled in model privacy settings.
+- Non-SQLite vector stores remain explicit adapter placeholders.
+- Minimal React workspace for:
+  - readable Chinese core workflow labels for import, task, matching, evidence, credibility, interview, and preparation panels.
+  - importing job evidence,
+  - parsing it as a job,
+  - importing resume text,
+  - confirming, inferring, or denying resume facts.
+  - viewing selected resume version history.
+  - viewing the latest resume version diff from the resume panel.
+  - creating, listing, and archiving local memory items.
+  - running gap analysis,
+  - browsing jobs and evidence,
+  - viewing job status and version history from the job list.
+  - opening raw evidence text and local snapshot text through backend endpoints,
+  - searching local evidence with citations,
+  - filtering and sorting evidence and job lists.
+  - viewing and editing RAG retriever/index settings.
+  - selecting SQLite local hash vector retrieval and viewing indexed chunk counts.
+  - viewing connectors and default source weights.
+  - viewing connector dependency availability for local PDF/OCR extraction.
+  - editing default source weights.
+  - editing model provider, base URL, model names, and privacy flags.
+  - editing per-evidence credibility overrides.
+  - deleting non-resume evidence and its derived local records from the evidence list.
+  - importing URL evidence.
+  - importing local text/Markdown/HTML/PDF/image files.
+  - importing structured JSON/CSV job or interview records.
+  - creating batch URL import tasks.
+  - selecting generic web page, article URL, job board URL, or interview source URL mode for batch URL imports.
+  - discovering jobs from user-provided public job-board listing/search pages.
+  - discovering jobs from user-provided company career pages.
+  - viewing task status and item-level errors with short polling after task creation.
+  - rerunning unfinished task items from the task detail view.
+  - recovering unfinished batch tasks from the task panel after an interrupted local run.
+  - selecting evidence type: job post, interview experience, or note.
+  - generating and browsing interview/written-test intelligence reports.
+  - generating preparation suggestions from selected resume and job with user-selectable interview evidence scope.
+  - creating application records from the selected job/resume.
+  - updating application status and notes.
+  - generating source-linked application material packages with confirmed facts, denied-fact guardrails, skill gaps, and evidence gaps.
+  - viewing active local memory included in application packages.
+  - generating Markdown, HTML, LaTeX, and PDF resume draft exports from an application package.
+  - previewing the generated resume draft and local export path.
+  - generating resume optimization suggestions grouped by direct edits, needs-confirmation items, and forbidden claims.
+  - explicitly confirming needs-confirmation optimization suggestions into local resume facts.
+  - deleting the selected resume and its derived local reports/exports from the resume panel.
+  - viewing and adding application events/reminders.
+  - marking application events done or reopening them.
+  - opening source links from application events.
+  - generating browser-assist manual steps and local prefill notes for selected applications.
+
+## Validation
+
+Run from project root:
+
+```powershell
+backend\.venv\Scripts\python.exe -c "from pathlib import Path; [compile(p.read_text(encoding='utf-8'), str(p), 'exec') for p in Path('backend/app').rglob('*.py')]; compile(Path('backend/tests/test_mvp_flow.py').read_text(encoding='utf-8'), 'backend/tests/test_mvp_flow.py', 'exec'); print('syntax ok')"
+```
+
+Result: passed.
+
+Run from project root:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -c "from app.main import app; print(app.title)"
+```
+
+Result: printed `Local Job Intelligence Agent`.
+
+Pytest is not installed in the current `.venv`, so the test functions were called directly:
+
+```powershell
+backend\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'backend'); import backend.tests.test_mvp_flow as t; ran=[name for name, fn in t.__dict__.items() if name.startswith('test_') and callable(fn) and not fn()]; print(f'direct tests passed: {len(ran)}')"
+```
+
+Result: passed with 51 direct test functions.
+
+Frontend build:
+
+```powershell
+cd frontend
+npm.cmd run build
+```
+
+Result: passed.
+
+Note: use `npm.cmd` in PowerShell if `npm.ps1` is blocked by the local execution policy.
+
+Backend packaging config:
+
+```powershell
+backend\.venv\Scripts\python.exe -c "import tomllib; from pathlib import Path; data=tomllib.loads(Path('backend/pyproject.toml').read_text(encoding='utf-8')); extras=data['project']['optional-dependencies']; assert {'pdf','ocr','pdf-export','all-extractors','dev'} <= set(extras); print('pyproject ok')"
+```
+
+Result: passed.
+
+Task worker CLI:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m app.tasks.worker --once
+```
+
+Result: printed `Recovered 0 unfinished task(s).`
+
+## Manual Run
+
+Backend:
+
+```powershell
+cd "E:\my project\job\backend"
+.\.venv\Scripts\activate
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Frontend:
+
+```powershell
+cd "E:\my project\job\frontend"
+npm install
+npm run dev
+```
+
+Open:
+
+```text
+http://127.0.0.1:5173
+```
+
+Optional task worker:
+
+```powershell
+cd "E:\my project\job\backend"
+.\.venv\Scripts\activate
+python -m app.tasks.worker --interval 10
+```
+
+## Next Implementation Slice
+
+Recommended next steps:
+
+1. Upgrade batch job discovery into a real `Job Search Agent`:
+   - user target and filter form,
+   - company list management with company name, aliases, official site, career URL, target keywords, and enabled status,
+   - company-career-first search plan for the current MVP,
+   - public search or configurable search API connector for discovering official career pages and official job detail URLs,
+   - limited-depth same-origin/same-site company career collection,
+   - source URL, HTML/text snapshot, raw text, and content hash for every imported job, with screenshot capture as an optional browser-backed enhancement.
+2. Keep BOSS/Liepin/Zhaopin platform connectors as reserved interfaces for the next slice:
+   - condition-form mode,
+   - search-URL fallback mode,
+   - current-page capture mode,
+   - local authorized browser collection when login or CAPTCHA is required.
+3. Add collection guardrails:
+   - no CAPTCHA bypass,
+   - no paywall/login bypass,
+   - low-frequency limited-page collection by default,
+   - pause for user action on login, CAPTCHA, risk-control, or submission steps.
+4. Keep application automation semi-automatic:
+   - prepare material packages and prefill notes,
+   - require user confirmation before applying, uploading, sending, or submitting.
+5. Replace fixed SQLite helper functions with a small repository layer to keep services thinner.
+6. Add a production embedding provider behind the RAG adapter:
+   - Ollama/OpenAI-compatible local endpoints,
+   - optional Qdrant/Chroma clients after the SQLite local backend.
+7. Expand the local task worker with explicit leases/heartbeats if multiple workers are needed.
