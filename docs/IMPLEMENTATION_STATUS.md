@@ -63,6 +63,12 @@ Implemented a runnable local-first skeleton:
 - Job list filtering/sorting by keyword, company, city, skill, title, and first-seen order.
 - Interview evidence parser and persisted interview reports.
 - Interview report extraction for stages, topics, questions, role/company hints, and confidence score.
+- Target-job workspace schema and APIs bind a selected job and resume without prematurely creating an application record.
+- Target-job workspaces aggregate the latest match report, ranked interview evidence, question-level intelligence, preparation report, application status, and a deterministic next action.
+- Interview evidence is linked by explainable tiers: exact company/role, close role, same company, same role, or general reference.
+- Interview question extraction persists normalized question samples with stage, topic, type, and occurrence count while preserving raw wording and source evidence.
+- Bounded Nowcoder query planning creates user-controlled local browser tasks for company/role interview-experience discovery.
+- The browser extension supports visible, already-signed-in Nowcoder search/result/detail capture with the same login/CAPTCHA/risk-control pause boundary as job boards.
 - Preparation reports that combine resume-job gap analysis with interview evidence.
 - Evidence-grounded preparation focus topics, risk items, action items, and citations.
 - Preparation report generation filters interview evidence by explicit company/role scope when available.
@@ -86,8 +92,11 @@ Implemented a runnable local-first skeleton:
 - Application events support `todo`, `done`, and `skipped` statuses with optional due time and source URL, without automating form submission.
 - Browser-assist API generates manual-only source-opening steps, local prefill notes, safety guardrails, and a local note event without submitting or filling external forms.
 - JD and interview parsers include basic English company and role extraction for mixed-language evidence.
-- Model and privacy settings API with local-first defaults.
-- Local-only mode forces remote resume/evidence processing flags off at the service layer.
+- BYOK AI service settings with provider presets for mainstream mainland China, global, local, and custom OpenAI-compatible services.
+- API keys are excluded from SQLite and API responses; storage prefers the operating-system keyring with a user-only local-file fallback.
+- A provider-neutral chat client supports OpenAI-compatible, Anthropic Messages, and Ollama request formats plus a privacy-safe connection test.
+- Local-only providers force remote resume/evidence processing flags off at the service layer.
+- Preparation reports use optional AI enhancement only when the required data permissions and credentials are present, and retain deterministic fallback output on model failure.
 - Lexical local retrieval with citations.
 - RAG can retrieve resume fact chunks, including denied-fact guardrails, through the resume evidence citation.
 - RAG can retrieve match report evidence chunks for prior gap/risk/recommendation summaries.
@@ -98,7 +107,9 @@ Implemented a runnable local-first skeleton:
 - SQLite vector RAG can also use user-configured Ollama, LM Studio, or OpenAI-compatible embedding endpoints.
 - Remote embedding endpoints are blocked for evidence chunks unless `allow_remote_evidence` is explicitly enabled in model privacy settings.
 - Non-SQLite vector stores remain explicit adapter placeholders.
-- Minimal React workspace for:
+- React workspace organized around job-seeker intent, with primary navigation for job discovery, target-job dossiers, and application progress, plus secondary local data/settings tools.
+- Each target-job dossier provides overview, resume match, interview intelligence, preparation, and progress tabs instead of mixing unrelated controls on one page.
+- Workspace details include:
   - readable Chinese core workflow labels for import, task, matching, evidence, credibility, interview, and preparation panels.
   - importing job evidence,
   - parsing it as a job,
@@ -167,13 +178,14 @@ cd backend
 
 Result: printed `Local Job Intelligence Agent`.
 
-Pytest is not installed in the current `.venv`, so the test functions were called directly:
+Backend test suite:
 
 ```powershell
-backend\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'backend'); import backend.tests.test_mvp_flow as t; ran=[name for name, fn in t.__dict__.items() if name.startswith('test_') and callable(fn) and not fn()]; print(f'direct tests passed: {len(ran)}')"
+cd backend
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Result: passed with 51 direct test functions.
+Result: passed with 67 tests, including target-job workspaces, interview question intelligence, bounded Nowcoder tasks, target/plan generation, public discovery execution, HTML snapshots, browser pairing/task/capture lifecycle, platform pause states, URL guardrails, and worker leases.
 
 Frontend build:
 
@@ -235,32 +247,44 @@ cd "E:\my project\job\backend"
 python -m app.tasks.worker --interval 10
 ```
 
-## Next Implementation Slice
+## Implemented Job Search Agent Slice
 
-Recommended next steps:
+Completed in the next-stage implementation:
 
-1. Upgrade batch job discovery into a real `Job Search Agent`:
+1. Upgraded batch job discovery into a `Job Search Agent`:
    - user target and filter form,
    - company list management with company name, aliases, official site, career URL, target keywords, and enabled status,
    - company-career-first search plan for the current MVP,
    - public search or configurable search API connector for discovering official career pages and official job detail URLs,
    - limited-depth same-origin/same-site company career collection,
    - source URL, HTML/text snapshot, raw text, and content hash for every imported job, with screenshot capture as an optional browser-backed enhancement.
-2. Keep BOSS/Liepin/Zhaopin platform connectors as reserved interfaces for the next slice:
+   - persisted search targets cover the complete filter set and persisted plans execute through ordinary resumable evidence-import tasks.
+2. Added BOSS/Liepin/Zhaopin platform interfaces and the first local browser operator:
    - condition-form mode,
    - search-URL fallback mode,
    - current-page capture mode,
-   - local authorized browser collection when login or CAPTCHA is required.
-3. Add collection guardrails:
+   - unpacked Manifest V3 extension using the user's already signed-in tab,
+   - short-lived hashed pairing tokens and browser task claim/lease/heartbeat protocol,
+   - HTML/text/visible screenshot capture into the existing Evidence Store and JobPost pipeline,
+   - login/CAPTCHA/risk-control/layout-change pause and user resume,
+   - no cookie export, CAPTCHA bypass, message sending, upload, application, or submission actions.
+3. Added collection guardrails:
    - no CAPTCHA bypass,
    - no paywall/login bypass,
    - low-frequency limited-page collection by default,
    - pause for user action on login, CAPTCHA, risk-control, or submission steps.
-4. Keep application automation semi-automatic:
+   - public evidence URLs reject non-HTTP schemes, literal private/loopback/link-local addresses, and responses larger than 5 MiB.
+4. Kept application automation semi-automatic:
    - prepare material packages and prefill notes,
    - require user confirmation before applying, uploading, sending, or submitting.
-5. Replace fixed SQLite helper functions with a small repository layer to keep services thinner.
-6. Add a production embedding provider behind the RAG adapter:
+5. Added small repository boundaries for search-agent persistence and task persistence/leases.
+6. Production embedding providers behind the RAG adapter are available:
    - Ollama/OpenAI-compatible local endpoints,
    - optional Qdrant/Chroma clients after the SQLite local backend.
-7. Expand the local task worker with explicit leases/heartbeats if multiple workers are needed.
+7. Expanded the local task worker with explicit leases and heartbeats so multiple workers cannot claim the same task concurrently.
+
+## Following Slice
+
+- Continue hardening selectors against real user-authorized platform pages and add adapter rule diagnostics/versioning as platform layouts change.
+- Add recurring incremental search-plan refresh and stale/down inference for jobs no longer observed.
+- Add configurable, explainable relevance scoring and shortlist ranking for discovered jobs.

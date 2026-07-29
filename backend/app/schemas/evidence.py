@@ -10,6 +10,9 @@ class TextImportRequest(BaseModel):
     source_type: str = "manual_text"
     item_type: str = "user_note"
     license_note: str | None = None
+    metadata: dict = Field(default_factory=dict, exclude=True)
+    raw_original: str | None = Field(default=None, exclude=True)
+    raw_original_type: str | None = Field(default=None, exclude=True)
 
 
 class UrlImportRequest(BaseModel):

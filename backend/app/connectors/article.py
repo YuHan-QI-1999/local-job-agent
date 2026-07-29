@@ -14,8 +14,10 @@ class ArticleUrlConnector(UrlConnector):
         return RawFetchResult(
             title=result.title,
             source_url=result.source_url,
-            raw_text=result.raw_text,
+            text=result.text,
             source_type=self.source_type,
             item_type=ref.metadata.get("item_type", "user_note"),
             metadata={**result.metadata, "connector": self.name, "import_policy": "user_provided_url_only"},
+            raw_content=result.raw_content,
+            raw_content_type=result.raw_content_type,
         )

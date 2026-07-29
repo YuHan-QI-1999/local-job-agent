@@ -149,6 +149,28 @@ CREATE TABLE IF NOT EXISTS match_reports (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS target_jobs (
+  id TEXT PRIMARY KEY,
+  job_post_id TEXT NOT NULL UNIQUE REFERENCES job_posts(id) ON DELETE CASCADE,
+  resume_id TEXT REFERENCES resumes(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'considering',
+  priority INTEGER NOT NULL DEFAULT 0,
+  notes TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS target_job_evidence (
+  target_job_id TEXT NOT NULL REFERENCES target_jobs(id) ON DELETE CASCADE,
+  evidence_item_id TEXT NOT NULL REFERENCES evidence_items(id) ON DELETE CASCADE,
+  interview_report_id TEXT REFERENCES interview_reports(id) ON DELETE SET NULL,
+  relevance_tier TEXT NOT NULL DEFAULT 'general',
+  relevance_score REAL NOT NULL DEFAULT 0,
+  match_reasons_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (target_job_id, evidence_item_id)
+);
+
 CREATE TABLE IF NOT EXISTS credibility_profiles (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -218,6 +240,124 @@ CREATE TABLE IF NOT EXISTS search_tasks (
   finished_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS job_search_targets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  roles_json TEXT NOT NULL DEFAULT '[]',
+  cities_json TEXT NOT NULL DEFAULT '[]',
+  salary_min_k INTEGER,
+  salary_max_k INTEGER,
+  experience TEXT,
+  education TEXT,
+  candidate_type TEXT,
+  job_type TEXT,
+  industries_json TEXT NOT NULL DEFAULT '[]',
+  company_sizes_json TEXT NOT NULL DEFAULT '[]',
+  work_modes_json TEXT NOT NULL DEFAULT '[]',
+  include_keywords_json TEXT NOT NULL DEFAULT '[]',
+  exclude_keywords_json TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS target_companies (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  aliases_json TEXT NOT NULL DEFAULT '[]',
+  official_url TEXT,
+  career_url TEXT,
+  target_keywords_json TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS search_plans (
+  id TEXT PRIMARY KEY,
+  target_id TEXT NOT NULL REFERENCES job_search_targets(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',
+  estimated_pages INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS search_plan_steps (
+  id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL REFERENCES search_plans(id) ON DELETE CASCADE,
+  step_order INTEGER NOT NULL DEFAULT 0,
+  connector_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  label TEXT NOT NULL,
+  query_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending',
+  task_id TEXT REFERENCES search_tasks(id),
+  requires_user_action INTEGER NOT NULL DEFAULT 0,
+  user_action_reason TEXT,
+  result_count INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS browser_pairings (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT,
+  expires_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS browser_tasks (
+  id TEXT PRIMARY KEY,
+  search_plan_step_id TEXT REFERENCES search_plan_steps(id) ON DELETE SET NULL,
+  platform TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  query_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'ready',
+  claimed_by TEXT,
+  claimed_at TEXT,
+  heartbeat_at TEXT,
+  lease_expires_at TEXT,
+  page_number INTEGER NOT NULL DEFAULT 0,
+  discovered_count INTEGER NOT NULL DEFAULT 0,
+  captured_count INTEGER NOT NULL DEFAULT 0,
+  max_pages INTEGER NOT NULL DEFAULT 3,
+  max_jobs INTEGER NOT NULL DEFAULT 30,
+  requires_user_action INTEGER NOT NULL DEFAULT 0,
+  user_action_reason TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS browser_task_events (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES browser_tasks(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  message TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS browser_captures (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES browser_tasks(id) ON DELETE CASCADE,
+  platform_job_id TEXT,
+  source_url TEXT NOT NULL,
+  evidence_item_id TEXT NOT NULL REFERENCES evidence_items(id) ON DELETE CASCADE,
+  job_post_id TEXT REFERENCES job_posts(id) ON DELETE SET NULL,
+  content_hash TEXT NOT NULL,
+  screenshot_path TEXT,
+  captured_at TEXT NOT NULL,
+  UNIQUE(task_id, source_url, content_hash)
+);
+
 CREATE TABLE IF NOT EXISTS search_task_items (
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES search_tasks(id) ON DELETE CASCADE,
@@ -241,6 +381,43 @@ CREATE TABLE IF NOT EXISTS interview_reports (
   questions_json TEXT NOT NULL DEFAULT '[]',
   confidence_score REAL NOT NULL DEFAULT 0.5,
   generated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS interview_questions (
+  id TEXT PRIMARY KEY,
+  interview_report_id TEXT NOT NULL REFERENCES interview_reports(id) ON DELETE CASCADE,
+  evidence_item_id TEXT NOT NULL REFERENCES evidence_items(id) ON DELETE CASCADE,
+  stage TEXT,
+  raw_question TEXT NOT NULL,
+  normalized_question TEXT NOT NULL,
+  topic TEXT,
+  question_type TEXT NOT NULL DEFAULT 'knowledge',
+  created_at TEXT NOT NULL,
+  UNIQUE(interview_report_id, normalized_question)
+);
+
+CREATE TABLE IF NOT EXISTS interview_search_runs (
+  id TEXT PRIMARY KEY,
+  target_job_id TEXT NOT NULL REFERENCES target_jobs(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'ready',
+  found_count INTEGER NOT NULL DEFAULT 0,
+  imported_count INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS interview_search_queries (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES interview_search_runs(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  query TEXT NOT NULL,
+  page_limit INTEGER NOT NULL DEFAULT 3,
+  status TEXT NOT NULL DEFAULT 'pending',
+  found_count INTEGER NOT NULL DEFAULT 0,
+  browser_task_id TEXT REFERENCES browser_tasks(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS preparation_reports (
@@ -351,6 +528,17 @@ def ensure_schema_migrations(conn) -> None:
         )
         """
     )
+    task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(search_tasks)").fetchall()}
+    for column, definition in (
+        ("lease_owner", "TEXT"),
+        ("lease_expires_at", "TEXT"),
+        ("heartbeat_at", "TEXT"),
+    ):
+        if column not in task_columns:
+            conn.execute(f"ALTER TABLE search_tasks ADD COLUMN {column} {definition}")
+    plan_step_columns = {row["name"] for row in conn.execute("PRAGMA table_info(search_plan_steps)").fetchall()}
+    if "step_order" not in plan_step_columns:
+        conn.execute("ALTER TABLE search_plan_steps ADD COLUMN step_order INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS resume_versions (
@@ -391,5 +579,65 @@ def ensure_schema_migrations(conn) -> None:
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         )
+        """
+    )
+    # Target-job workspace tables are repeated here so upgrades from older local
+    # databases receive them even when the initial schema predates this release.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS target_jobs (
+          id TEXT PRIMARY KEY,
+          job_post_id TEXT NOT NULL UNIQUE REFERENCES job_posts(id) ON DELETE CASCADE,
+          resume_id TEXT REFERENCES resumes(id) ON DELETE SET NULL,
+          status TEXT NOT NULL DEFAULT 'considering',
+          priority INTEGER NOT NULL DEFAULT 0,
+          notes TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS interview_questions (
+          id TEXT PRIMARY KEY,
+          interview_report_id TEXT NOT NULL REFERENCES interview_reports(id) ON DELETE CASCADE,
+          evidence_item_id TEXT NOT NULL REFERENCES evidence_items(id) ON DELETE CASCADE,
+          stage TEXT,
+          raw_question TEXT NOT NULL,
+          normalized_question TEXT NOT NULL,
+          topic TEXT,
+          question_type TEXT NOT NULL DEFAULT 'knowledge',
+          created_at TEXT NOT NULL,
+          UNIQUE(interview_report_id, normalized_question)
+        );
+        CREATE TABLE IF NOT EXISTS target_job_evidence (
+          target_job_id TEXT NOT NULL REFERENCES target_jobs(id) ON DELETE CASCADE,
+          evidence_item_id TEXT NOT NULL REFERENCES evidence_items(id) ON DELETE CASCADE,
+          interview_report_id TEXT REFERENCES interview_reports(id) ON DELETE SET NULL,
+          relevance_tier TEXT NOT NULL DEFAULT 'general',
+          relevance_score REAL NOT NULL DEFAULT 0,
+          match_reasons_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (target_job_id, evidence_item_id)
+        );
+        CREATE TABLE IF NOT EXISTS interview_search_runs (
+          id TEXT PRIMARY KEY,
+          target_job_id TEXT NOT NULL REFERENCES target_jobs(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'ready',
+          found_count INTEGER NOT NULL DEFAULT 0,
+          imported_count INTEGER NOT NULL DEFAULT 0,
+          error_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          started_at TEXT,
+          finished_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS interview_search_queries (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES interview_search_runs(id) ON DELETE CASCADE,
+          source TEXT NOT NULL,
+          query TEXT NOT NULL,
+          page_limit INTEGER NOT NULL DEFAULT 3,
+          status TEXT NOT NULL DEFAULT 'pending',
+          found_count INTEGER NOT NULL DEFAULT 0,
+          browser_task_id TEXT REFERENCES browser_tasks(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL
+        );
         """
     )

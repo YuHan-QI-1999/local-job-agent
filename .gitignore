@@ -22,6 +22,8 @@ data/snapshots/*
 data/indexes/*
 data/exports/*
 data/test-runtime/
+backend/data/test-runtime/
+data/.secrets.json
 !data/artifacts/.gitkeep
 !data/snapshots/.gitkeep
 !data/indexes/.gitkeep

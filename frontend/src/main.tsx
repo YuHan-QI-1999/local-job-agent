@@ -1,8 +1,11 @@
 ﻿import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
+import { AppShell, type AppView } from "./components/AppShell";
+import { DashboardPage } from "./pages/DashboardPage";
+import { TargetJobsPage } from "./pages/TargetJobsPage";
 
-const API_BASE = "http://127.0.0.1:8000/api";
+const API_BASE = (import.meta as any).env?.VITE_API_BASE ?? "http://127.0.0.1:8000/api";
 
 type EvidenceItem = {
   id: string;
@@ -141,15 +144,38 @@ type CredibilityProfile = {
 
 type ModelSettings = {
   id: string;
-  provider: "ollama" | "lmstudio" | "openai_compatible";
+  provider: string;
   base_url: string;
   model: string;
   embedding_model: string;
   local_only: boolean;
   allow_remote_resume: boolean;
   allow_remote_evidence: boolean;
+  api_key_configured: boolean;
+  api_key_masked?: string | null;
+  secret_storage: "none" | "system_keyring" | "protected_local_file";
   created_at: string;
   updated_at: string;
+};
+
+type ProviderPreset = {
+  id: string;
+  name: string;
+  region: "mainland" | "global" | "local" | "custom";
+  api_format: string;
+  base_url: string;
+  default_model: string;
+  requires_api_key: boolean;
+  description: string;
+  console_url?: string | null;
+};
+
+type ModelConnectionTest = {
+  ok: boolean;
+  provider: string;
+  model: string;
+  latency_ms: number;
+  message: string;
 };
 
 type SearchResult = {
@@ -257,6 +283,40 @@ type PreparationReport = {
   generated_at: string;
 };
 
+type TargetJob = {
+  id: string;
+  job_post_id: string;
+  resume_id?: string | null;
+  status: string;
+  priority: number;
+  notes?: string | null;
+  created_at: string;
+  updated_at: string;
+  job: JobPost;
+  resume?: { id: string; name: string } | null;
+  match_score?: number | null;
+  interview_count: number;
+  preparation_count: number;
+  application_status?: string | null;
+};
+
+type TargetWorkspace = {
+  target_job: TargetJob;
+  latest_match?: MatchReport | null;
+  interview_intelligence: {
+    evidence_count: number;
+    sources: Record<string, number>;
+    stages: [string, number][];
+    topics: [string, number][];
+    questions: { normalized_question: string; raw_question: string; topic?: string | null; stage?: string | null; sample_count: number }[];
+    items: { evidence_item_id: string; title: string; source_url?: string | null; published_at?: string | null; relevance_tier: string; relevance_score: number; match_reasons: string[] }[];
+    latest_search_run?: { status: string; queries: { query: string; status: string; found_count: number }[]; browser_task_ids: string[] } | null;
+  };
+  latest_preparation?: PreparationReport | null;
+  application?: { status?: string } | null;
+  next_action: { kind: string; title: string; view: string };
+};
+
 type ApplicationMaterials = {
   job?: { id: string; title: string; company?: string | null; skills?: string[] };
   resume?: { id: string; name: string } | null;
@@ -337,6 +397,37 @@ type BrowserAssistRecord = {
   event_ids: string[];
 };
 
+type JobSearchTarget = {
+  id: string; name: string; roles: string[]; cities: string[]; salary_min_k?: number | null;
+  salary_max_k?: number | null; experience?: string | null; education?: string | null;
+  candidate_type?: string | null; job_type?: string | null; include_keywords: string[];
+  exclude_keywords: string[]; enabled: boolean;
+};
+
+type TargetCompany = {
+  id: string; name: string; aliases: string[]; official_url?: string | null;
+  career_url?: string | null; target_keywords: string[]; enabled: boolean;
+};
+
+type SearchPlanStep = {
+  id: string; connector_id: string; mode: string; label: string; status: string;
+  task_id?: string | null; requires_user_action: boolean; user_action_reason?: string | null;
+  result_count: number; error?: string | null;
+};
+
+type SearchPlan = {
+  id: string; target_id: string; name: string; status: string; estimated_pages: number;
+  steps: SearchPlanStep[];
+};
+
+type BrowserPairing = { pairing_id: string; token: string; expires_at: string; server_url: string };
+
+type BrowserTask = {
+  id: string; platform: string; mode: string; status: string; page_number: number;
+  discovered_count: number; captured_count: number; max_pages: number; max_jobs: number;
+  requires_user_action: boolean; user_action_reason?: string | null; error?: string | null;
+};
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = init?.body instanceof FormData;
   const res = await fetch(`${API_BASE}${path}`, {
@@ -360,7 +451,57 @@ function withParams(path: string, params: Record<string, string | number | null 
   return query ? `${path}?${query}` : path;
 }
 
+const connectorCopy: Record<string, { label: string; description: string; fix?: string }> = {
+  manual_text: { label: "粘贴文本", description: "直接保存岗位描述、面经或个人笔记。" },
+  url: { label: "普通网页", description: "从你提供的公开网页提取正文。" },
+  article_url: { label: "文章页面", description: "保存公开文章并保留原始链接。" },
+  job_board_url: { label: "岗位详情页", description: "从公开岗位链接提取职位信息。" },
+  job_board_search: { label: "公开岗位列表", description: "从公开搜索页发现多个岗位。" },
+  interview_source_url: { label: "面经页面", description: "从公开面经中整理流程、题目和关注点。" },
+  company_career: { label: "公司招聘官网", description: "沿公司官网的招聘入口发现岗位。" },
+  web_job_search: { label: "公开网页搜索", description: "通过你配置的搜索服务寻找岗位线索。" },
+  boss_browser: { label: "BOSS 直聘", description: "通过浏览器扩展读取你已登录的搜索页面。" },
+  liepin_browser: { label: "猎聘", description: "通过浏览器扩展读取你已登录的搜索页面。" },
+  zhaopin_browser: { label: "智联招聘", description: "通过浏览器扩展读取你已登录的搜索页面。" },
+  text_file: { label: "文本文件", description: "导入 TXT、Markdown 等文本资料。" },
+  pdf_file: { label: "PDF 文件", description: "提取文本型 PDF 中的内容。", fix: "安装 PDF 解析组件后即可使用。" },
+  image_ocr: { label: "图片文字识别", description: "识别截图或扫描图片里的文字。", fix: "安装图片识别组件和本机 OCR 后即可使用。" },
+};
+
+const connectorGroups = [
+  { title: "寻找岗位", note: "从公开网页或已登录的招聘平台发现岗位。", names: ["company_career", "web_job_search", "job_board_search", "boss_browser", "liepin_browser", "zhaopin_browser"] },
+  { title: "导入网页", note: "把岗位详情、文章和面经保存到本地资料库。", names: ["url", "article_url", "job_board_url", "interview_source_url"] },
+  { title: "导入文件", note: "处理粘贴内容和本机文件。", names: ["manual_text", "text_file", "pdf_file", "image_ocr"] },
+];
+
+const sourceTypeLabels: Record<string, string> = {
+  manual_text: "手动录入",
+  url: "普通网页",
+  article_url: "公开文章",
+  job_board_url: "岗位详情页",
+  job_board_search: "岗位搜索页",
+  interview_source_url: "面经页面",
+  company_career: "公司招聘官网",
+  web_job_search: "公开网页搜索",
+  boss_browser: "BOSS 直聘页面",
+  liepin_browser: "猎聘页面",
+  zhaopin_browser: "智联招聘页面",
+  text_file: "文本文件",
+  pdf_file: "PDF 文件",
+  image_ocr: "图片文字识别",
+  official_site: "企业或机构官网",
+  job_board: "招聘平台",
+  user_upload: "用户上传文件",
+  forum_interview: "社区面经",
+  social_media: "社交媒体",
+  ai_inference: "AI 生成内容",
+};
+
 function App() {
+  const initialHash = window.location.hash.replace("#", "") as AppView;
+  const [activeView, setActiveView] = useState<AppView>(["home", "search", "targets", "resume", "prepare", "apply", "library", "settings"].includes(initialHash) ? initialHash : "home");
+  const [searchMode, setSearchMode] = useState<"agent" | "browser" | "import">("agent");
+  const [settingsMode, setSettingsMode] = useState<"ai" | "capabilities" | "retrieval">("ai");
   const [evidence, setEvidence] = useState<EvidenceItem[]>([]);
   const [jobs, setJobs] = useState<JobPost[]>([]);
   const [jobVersions, setJobVersions] = useState<Record<string, JobPostVersion[]>>({});
@@ -374,6 +515,9 @@ function App() {
   const [credibility, setCredibility] = useState<CredibilityProfile | null>(null);
   const [modelSettings, setModelSettings] = useState<ModelSettings | null>(null);
   const [modelSettingsDraft, setModelSettingsDraft] = useState<ModelSettings | null>(null);
+  const [providerPresets, setProviderPresets] = useState<ProviderPreset[]>([]);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [modelConnectionTest, setModelConnectionTest] = useState<ModelConnectionTest | null>(null);
   const [ragStatus, setRagStatus] = useState<RagStatus | null>(null);
   const [ragSettingsDraft, setRagSettingsDraft] = useState<RagStatus["settings"] | null>(null);
   const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
@@ -383,6 +527,16 @@ function App() {
   const [evidenceFilter, setEvidenceFilter] = useState({ q: "", item_type: "", source_type: "", min_credibility: "", sort: "created_desc" });
   const [jobFilter, setJobFilter] = useState({ q: "", company: "", city: "", skill: "", sort: "first_seen_desc" });
   const [tasks, setTasks] = useState<SearchTask[]>([]);
+  const [searchTargets, setSearchTargets] = useState<JobSearchTarget[]>([]);
+  const [targetCompanies, setTargetCompanies] = useState<TargetCompany[]>([]);
+  const [searchPlans, setSearchPlans] = useState<SearchPlan[]>([]);
+  const [browserTasks, setBrowserTasks] = useState<BrowserTask[]>([]);
+  const [browserPairing, setBrowserPairing] = useState<BrowserPairing | null>(null);
+  const [targetJobs, setTargetJobs] = useState<TargetJob[]>([]);
+  const [activeTargetId, setActiveTargetId] = useState("");
+  const [targetWorkspace, setTargetWorkspace] = useState<TargetWorkspace | null>(null);
+  const [targetTab, setTargetTab] = useState("overview");
+  const [targetBusy, setTargetBusy] = useState("");
   const [selectedTask, setSelectedTask] = useState<SearchTask | null>(null);
   const [interviewReports, setInterviewReports] = useState<InterviewReport[]>([]);
   const [preparationReports, setPreparationReports] = useState<PreparationReport[]>([]);
@@ -432,21 +586,47 @@ function App() {
   const [memoryKey, setMemoryKey] = useState("");
   const [memoryValue, setMemoryValue] = useState("");
   const [memoryNote, setMemoryNote] = useState("");
+  const [targetName, setTargetName] = useState("我的求职目标");
+  const [targetRoles, setTargetRoles] = useState("Java 后端,后端开发");
+  const [targetCities, setTargetCities] = useState("上海");
+  const [targetExclude, setTargetExclude] = useState("外包");
+  const [targetSalaryMin, setTargetSalaryMin] = useState("");
+  const [targetSalaryMax, setTargetSalaryMax] = useState("");
+  const [targetExperience, setTargetExperience] = useState("");
+  const [targetEducation, setTargetEducation] = useState("");
+  const [targetIndustries, setTargetIndustries] = useState("");
+  const [targetCompanySizes, setTargetCompanySizes] = useState("");
+  const [targetWorkModes, setTargetWorkModes] = useState("");
+  const [targetCandidateType, setTargetCandidateType] = useState("社招");
+  const [targetJobType, setTargetJobType] = useState("全职");
+  const [companyName, setCompanyName] = useState("");
+  const [companyOfficialUrl, setCompanyOfficialUrl] = useState("");
+  const [companyCareerUrl, setCompanyCareerUrl] = useState("");
+  const [searchBaseUrl, setSearchBaseUrl] = useState("http://127.0.0.1:8080");
+  const [platformMode, setPlatformMode] = useState("");
+  const [platformConnector, setPlatformConnector] = useState("boss_browser");
+  const [platformSearchUrl, setPlatformSearchUrl] = useState("");
 
   async function refresh() {
-    const [e, j, r, c, cp, ms, rag, t, ir, pr, ar, mem] = await Promise.all([
+    const [e, j, r, c, cp, ms, providers, rag, t, ir, pr, ar, mem, targets, companies, plans, browser, targetItems] = await Promise.all([
       api<{ items: EvidenceItem[] }>(withParams("/evidence", evidenceFilter)),
       api<{ items: JobPost[] }>(withParams("/jobs", jobFilter)),
       api<{ items: Resume[] }>("/resumes"),
       api<{ items: ConnectorInfo[] }>("/connectors"),
       api<CredibilityProfile>("/credibility/default"),
       api<ModelSettings>("/settings/model"),
+      api<ProviderPreset[]>("/settings/model/providers"),
       api<RagStatus>("/rag/status"),
       api<{ items: SearchTask[] }>("/tasks"),
       api<{ items: InterviewReport[] }>("/interview"),
       api<{ items: PreparationReport[] }>("/preparation"),
       api<{ items: ApplicationRecord[] }>("/applications"),
       api<{ items: MemoryItem[] }>("/memory"),
+      api<JobSearchTarget[]>("/search-agent/targets"),
+      api<TargetCompany[]>("/search-agent/companies"),
+      api<SearchPlan[]>("/search-agent/plans"),
+      api<{ items: BrowserTask[] }>("/browser/tasks"),
+      api<{ items: TargetJob[] }>("/target-jobs"),
     ]);
     setEvidence(e.items);
     setCredibilityDrafts(Object.fromEntries(e.items.map((item) => [item.id, item.credibility_user == null ? "" : String(item.credibility_user)])));
@@ -457,8 +637,10 @@ function App() {
     }
     setConnectors(c.items);
     setCredibility(cp);
-    setModelSettings(ms);
-    setModelSettingsDraft(ms);
+    const normalizedModelSettings = ms.provider === "openai_compatible" ? { ...ms, provider: "custom_openai" } : ms;
+    setModelSettings(normalizedModelSettings);
+    setModelSettingsDraft(normalizedModelSettings);
+    setProviderPresets(providers);
     setRagStatus(rag);
     setRagSettingsDraft(rag.settings);
     setSourceTypeWeights(cp.weights.source_type ?? {});
@@ -467,6 +649,18 @@ function App() {
     setPreparationReports(pr.items);
     setApplications(ar.items);
     setMemoryItems(mem.items);
+    setSearchTargets(targets);
+    setTargetCompanies(companies);
+    setSearchPlans(plans);
+    setBrowserTasks(browser.items);
+    setTargetJobs(targetItems.items);
+    const nextTargetId = activeTargetId && targetItems.items.some((item) => item.id === activeTargetId)
+      ? activeTargetId : targetItems.items[0]?.id || "";
+    if (nextTargetId !== activeTargetId) setActiveTargetId(nextTargetId);
+    if (activeView === "targets" && nextTargetId) {
+      const workspace = await api<TargetWorkspace>(`/target-jobs/${nextTargetId}/workspace`);
+      setTargetWorkspace(workspace);
+    }
     if (selectedApplication) {
       const refreshedApplication = ar.items.find((item) => item.id === selectedApplication.id);
       if (refreshedApplication) setSelectedApplication(refreshedApplication);
@@ -477,6 +671,17 @@ function App() {
 
   useEffect(() => {
     refresh().catch((err) => setError(String(err)));
+  }, []);
+
+  useEffect(() => {
+    const syncViewFromHash = () => {
+      const nextView = window.location.hash.replace("#", "") as AppView;
+      if (["home", "search", "targets", "resume", "prepare", "apply", "library", "settings"].includes(nextView)) {
+        setActiveView(nextView);
+      }
+    };
+    window.addEventListener("hashchange", syncViewFromHash);
+    return () => window.removeEventListener("hashchange", syncViewFromHash);
   }, []);
 
   const latestEvidence = useMemo(() => evidence[0], [evidence]);
@@ -907,6 +1112,87 @@ function App() {
     setSourceTypeWeights(updated.weights.source_type ?? {});
   }
 
+  const splitValues = (value: string) => value.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean);
+
+  async function createSearchTarget() {
+    setError("");
+    await api<JobSearchTarget>("/search-agent/targets", {
+      method: "POST",
+      body: JSON.stringify({
+        name: targetName, roles: splitValues(targetRoles), cities: splitValues(targetCities),
+        salary_min_k: targetSalaryMin ? Number(targetSalaryMin) : null,
+        salary_max_k: targetSalaryMax ? Number(targetSalaryMax) : null,
+        experience: targetExperience || null, education: targetEducation || null,
+        candidate_type: targetCandidateType || null, job_type: targetJobType || null,
+        include_keywords: [], exclude_keywords: splitValues(targetExclude),
+        industries: splitValues(targetIndustries), company_sizes: splitValues(targetCompanySizes),
+        work_modes: splitValues(targetWorkModes), enabled: true,
+      }),
+    });
+    await refresh();
+  }
+
+  async function createTargetCompany() {
+    setError("");
+    await api<TargetCompany>("/search-agent/companies", {
+      method: "POST",
+      body: JSON.stringify({
+        name: companyName, aliases: [], official_url: companyOfficialUrl || null,
+        career_url: companyCareerUrl || null, target_keywords: splitValues(targetRoles), enabled: true,
+      }),
+    });
+    setCompanyName("");
+    await refresh();
+  }
+
+  async function createSearchPlan() {
+    if (!searchTargets[0]) return;
+    setError("");
+    await api<SearchPlan>("/search-agent/plans", {
+      method: "POST",
+      body: JSON.stringify({
+        target_id: searchTargets[0].id, company_ids: targetCompanies.filter((item) => item.enabled).map((item) => item.id),
+        include_public_search: true, search_base_url: searchBaseUrl || null, public_sites: [],
+        max_results_per_step: 20, max_pages_per_company: 20, max_depth: 2,
+        rate_limit_seconds: 1, platform_modes: platformMode ? [platformMode] : [],
+        platform_connectors: platformMode ? [platformConnector] : [],
+        platform_search_urls: platformSearchUrl ? { [platformConnector]: platformSearchUrl } : {},
+      }),
+    });
+    await refresh();
+  }
+
+  async function executeSearchPlan(planId: string) {
+    setError("");
+    await api<SearchPlan>(`/search-agent/plans/${planId}/execute`, { method: "POST" });
+    window.setTimeout(() => refresh().catch((err) => setError(String(err))), 1200);
+  }
+
+  async function createBrowserPairing() {
+    setError("");
+    const pairing = await api<BrowserPairing>("/browser/pairings", {
+      method: "POST", body: JSON.stringify({ name: "Chrome extension", expires_in_days: 30 }),
+    });
+    setBrowserPairing(pairing);
+  }
+
+  async function resumeBrowserTask(taskId: string) {
+    setError("");
+    await api<BrowserTask>(`/browser/tasks/${taskId}/resume`, { method: "POST" });
+    await refresh();
+  }
+
+  async function createCurrentPageTask() {
+    setError("");
+    await api<BrowserTask>("/browser/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        platform: platformConnector.replace("_browser", ""), mode: "current_page", query: {}, max_pages: 1, max_jobs: 1,
+      }),
+    });
+    await refresh();
+  }
+
   async function saveModelSettings() {
     if (!modelSettingsDraft) return;
     setError("");
@@ -917,6 +1203,7 @@ function App() {
         base_url: modelSettingsDraft.base_url,
         model: modelSettingsDraft.model,
         embedding_model: modelSettingsDraft.embedding_model,
+        api_key: apiKeyDraft.trim() || null,
         local_only: modelSettingsDraft.local_only,
         allow_remote_resume: modelSettingsDraft.allow_remote_resume,
         allow_remote_evidence: modelSettingsDraft.allow_remote_evidence,
@@ -924,6 +1211,47 @@ function App() {
     });
     setModelSettings(updated);
     setModelSettingsDraft(updated);
+    setApiKeyDraft("");
+    setModelConnectionTest(null);
+  }
+
+  function selectModelProvider(providerId: string) {
+    const preset = providerPresets.find((item) => item.id === providerId);
+    if (!preset) return;
+    setApiKeyDraft("");
+    setModelConnectionTest(null);
+    setModelSettingsDraft((previous) => previous && {
+      ...previous,
+      provider: preset.id,
+      base_url: preset.base_url,
+      model: preset.default_model,
+      local_only: preset.region === "local",
+      allow_remote_resume: preset.region === "local" ? false : previous.allow_remote_resume,
+      allow_remote_evidence: preset.region === "local" ? false : previous.allow_remote_evidence,
+      api_key_configured: modelSettings?.provider === preset.id ? modelSettings.api_key_configured : false,
+      api_key_masked: modelSettings?.provider === preset.id ? modelSettings.api_key_masked : null,
+      secret_storage: modelSettings?.provider === preset.id ? modelSettings.secret_storage : "none",
+    });
+  }
+
+  async function testSavedModelSettings() {
+    setError("");
+    const result = await api<ModelConnectionTest>("/settings/model/test", { method: "POST" });
+    setModelConnectionTest(result);
+  }
+
+  async function saveAndTestModelSettings() {
+    await saveModelSettings();
+    await testSavedModelSettings();
+  }
+
+  async function deleteSavedApiKey() {
+    setError("");
+    const updated = await api<ModelSettings>("/settings/model/api-key", { method: "DELETE" });
+    setModelSettings(updated);
+    setModelSettingsDraft(updated);
+    setApiKeyDraft("");
+    setModelConnectionTest(null);
   }
 
   async function saveRagSettings() {
@@ -970,6 +1298,84 @@ function App() {
     await refresh();
   }
 
+  async function loadTargetWorkspace(targetId: string, tab = targetTab) {
+    setError("");
+    setActiveTargetId(targetId);
+    setTargetTab(tab);
+    const workspace = await api<TargetWorkspace>(`/target-jobs/${targetId}/workspace`);
+    setTargetWorkspace(workspace);
+  }
+
+  async function addJobToTargets(jobId: string) {
+    setError("");
+    const target = await api<TargetJob>("/target-jobs", {
+      method: "POST",
+      body: JSON.stringify({ job_post_id: jobId, resume_id: selectedResume || null, status: "considering" }),
+    });
+    await refresh();
+    await loadTargetWorkspace(target.id, "overview");
+    navigate("targets");
+  }
+
+  async function updateActiveTarget(payload: Record<string, unknown>) {
+    if (!activeTargetId) return;
+    setError("");
+    await api<TargetJob>(`/target-jobs/${activeTargetId}`, { method: "PATCH", body: JSON.stringify(payload) });
+    await refresh();
+    await loadTargetWorkspace(activeTargetId);
+  }
+
+  async function analyzeActiveTarget() {
+    if (!activeTargetId) return;
+    setTargetBusy("match");
+    setError("");
+    try {
+      await api<MatchReport>(`/target-jobs/${activeTargetId}/match`, { method: "POST" });
+      await refresh();
+      await loadTargetWorkspace(activeTargetId, "match");
+    } finally {
+      setTargetBusy("");
+    }
+  }
+
+  async function searchActiveTargetInterviews() {
+    if (!activeTargetId) return;
+    setTargetBusy("interview");
+    setError("");
+    try {
+      await api(`/target-jobs/${activeTargetId}/interview-search`, { method: "POST" });
+      await refresh();
+      await loadTargetWorkspace(activeTargetId, "interview");
+    } finally {
+      setTargetBusy("");
+    }
+  }
+
+  async function refreshActiveTargetEvidence() {
+    if (!activeTargetId) return;
+    setTargetBusy("interview");
+    setError("");
+    try {
+      await api(`/target-jobs/${activeTargetId}/interview-intelligence/refresh`, { method: "POST" });
+      await loadTargetWorkspace(activeTargetId, "interview");
+    } finally {
+      setTargetBusy("");
+    }
+  }
+
+  async function prepareActiveTarget() {
+    if (!activeTargetId) return;
+    setTargetBusy("preparation");
+    setError("");
+    try {
+      await api<PreparationReport>(`/target-jobs/${activeTargetId}/preparation?interview_scope=strict`, { method: "POST" });
+      await refresh();
+      await loadTargetWorkspace(activeTargetId, "preparation");
+    } finally {
+      setTargetBusy("");
+    }
+  }
+
   async function deleteEvidenceItem(evidenceId: string) {
     setError("");
     if (!window.confirm("Delete this evidence and derived records?")) {
@@ -979,19 +1385,62 @@ function App() {
     await refresh();
   }
 
+  const waitingBrowserCount = browserTasks.filter((task) => task.status === "waiting_user").length;
+  const selectedProviderPreset = providerPresets.find((item) => item.id === modelSettingsDraft?.provider);
+  const viewMeta: Record<AppView, { eyebrow: string; title: string; description: string }> = {
+    home: { eyebrow: "求职档案", title: "概览", description: "今天最值得推进的一步。" },
+    search: { eyebrow: "岗位发现", title: "找岗位", description: "定义目标、选择渠道，让岗位和来源一起进入本地档案。" },
+    targets: { eyebrow: "岗位作战室", title: "目标岗位", description: "围绕具体岗位串联匹配、面经、准备和进度。" },
+    resume: { eyebrow: "我的资料", title: "简历匹配", description: "只用真实、可确认的经历判断匹配与差距。" },
+    prepare: { eyebrow: "准备工具", title: "面试准备", description: "从岗位、面经和本地证据中整理准备重点。" },
+    apply: { eyebrow: "求职进度", title: "投递跟进", description: "准备材料，记录节点，把下一次行动留在时间线上。" },
+    library: { eyebrow: "工具与数据", title: "资料库", description: "管理原文、快照、用户记忆和本地引用。" },
+    settings: { eyebrow: "工具与数据", title: "设置", description: "配置模型、检索方式、来源权重和本地依赖。" },
+  };
+  const navigate = (view: AppView) => {
+    window.location.hash = view;
+    setActiveView(view);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   return (
-    <main>
-      <header>
-        <div>
-          <h1>Local Job Intelligence Agent</h1>
-          <p>本地优先的岗位证据、简历 gap 和求职情报工作台</p>
-        </div>
-      </header>
+    <AppShell activeView={activeView} onNavigate={navigate} counts={{ jobs: jobs.length, applications: applications.length, waitingBrowser: waitingBrowserCount }}>
+      {activeView !== "targets" && <header className="page-header">
+        <div><span className="eyebrow">{viewMeta[activeView].eyebrow}</span><h1>{viewMeta[activeView].title}</h1><p>{viewMeta[activeView].description}</p></div>
+        <button className="refresh-button" onClick={() => refresh().catch((err) => setError(String(err)))}>同步本地数据</button>
+      </header>}
 
       {error && <div className="error">{error}</div>}
 
-      <section className="grid">
-        <div className="panel">
+      {activeView === "home" && (
+        <DashboardPage
+          counts={{ targets: targetJobs.length, jobs: jobs.length, resumes: resumes.length, applications: applications.length, evidence: evidence.length, waitingBrowser: waitingBrowserCount }}
+          recentJobs={jobs.slice(0, 5).map((job) => ({ id: job.id, title: job.title, company: job.company_name_raw, city: job.city, status: job.status }))}
+          onNavigate={navigate}
+        />
+      )}
+
+      {activeView === "targets" && <TargetJobsPage
+        targets={targetJobs}
+        resumes={resumes}
+        activeId={activeTargetId}
+        workspace={targetWorkspace}
+        tab={targetTab}
+        busy={targetBusy}
+        onSelect={(id) => loadTargetWorkspace(id, "overview").catch((err) => setError(String(err)))}
+        onTab={setTargetTab}
+        onResume={(resumeId) => updateActiveTarget({ resume_id: resumeId || null }).catch((err) => setError(String(err)))}
+        onStatus={(status) => updateActiveTarget({ status }).catch((err) => setError(String(err)))}
+        onAnalyze={() => analyzeActiveTarget().catch((err) => setError(String(err)))}
+        onSearchInterviews={() => searchActiveTargetInterviews().catch((err) => setError(String(err)))}
+        onRefreshEvidence={() => refreshActiveTargetEvidence().catch((err) => setError(String(err)))}
+        onPrepare={() => prepareActiveTarget().catch((err) => setError(String(err)))}
+        onNavigateSearch={() => navigate("search")}
+        onNavigateProgress={() => navigate("apply")}
+      />}
+
+      {(activeView === "library" || activeView === "resume") && <section className="grid page-enter">
+        {activeView === "library" && <div className="panel">
           <h2>导入岗位证据</h2>
           <label>
             资料类型
@@ -1032,10 +1481,10 @@ function App() {
           <button onClick={() => importEvidence().catch((err) => setError(String(err)))} disabled={!evidenceText.trim()}>
             保存证据
           </button>
-        </div>
+        </div>}
 
-        <div className="panel">
-          <h2>Import Resume</h2>
+        {activeView === "resume" && <div className="panel">
+          <h2>简历与事实</h2>
           <label>
             简历名称
             <input value={resumeName} onChange={(e: any) => setResumeName(e.target.value)} />
@@ -1082,7 +1531,7 @@ function App() {
           )}
           {resumeVersions.map((version) => (
             <p className="muted compact-item" key={version.id}>
-              {version.created_at} 路 {version.version_type} 路 {version.summary} 路 facts {version.facts.length}
+              {version.created_at} · {version.version_type} · {version.summary} · facts {version.facts.length}
             </p>
           ))}
           <div className="divider" />
@@ -1106,14 +1555,14 @@ function App() {
           </div>
           {resumes.find((resume) => resume.id === selectedResume)?.facts.map((fact) => (
             <p className="muted" key={fact.id}>
-              {fact.status} 路 {fact.fact_type} 路 {fact.value}
+              {fact.status} · {fact.fact_type} · {fact.value}
             </p>
           ))}
-        </div>
-      </section>
+        </div>}
+      </section>}
 
-      <section className="panel">
-        <h2>Local Memory</h2>
+      {activeView === "library" && <section className="panel page-enter">
+        <h2>我的求职偏好</h2>
         <div className="filter-grid">
           <select value={memoryType} onChange={(e: any) => setMemoryType(e.target.value)}>
             <option value="preference">Preference</option>
@@ -1141,9 +1590,101 @@ function App() {
             </button>
           </article>
         ))}
-      </section>
+      </section>}
 
-      <section className="panel">
+      {activeView === "search" && <section className="panel page-enter search-workbench">
+        <div className="section-heading">
+          <div><span className="eyebrow">搜索工作台</span><h2>岗位发现</h2></div>
+          <div className="mode-switch" role="tablist" aria-label="岗位发现方式">
+            <button className={searchMode === "agent" ? "active" : ""} onClick={() => setSearchMode("agent")}>搜索计划</button>
+            <button className={searchMode === "browser" ? "active" : ""} onClick={() => setSearchMode("browser")}>登录页桥接</button>
+            <button className={searchMode === "import" ? "active" : ""} onClick={() => setSearchMode("import")}>批量导入</button>
+          </div>
+        </div>
+        <div className={searchMode === "agent" ? "mode-panel" : "mode-panel is-hidden"}>
+        <p className="muted">从求职目标生成公开搜索与公司官网采集计划。执行前会展示渠道和预计访问页数。</p>
+        <div className="filter-grid">
+          <label>目标名称<input value={targetName} onChange={(e: any) => setTargetName(e.target.value)} /></label>
+          <label>岗位方向<input value={targetRoles} onChange={(e: any) => setTargetRoles(e.target.value)} placeholder="Java 后端,后端开发" /></label>
+          <label>城市<input value={targetCities} onChange={(e: any) => setTargetCities(e.target.value)} placeholder="上海,杭州" /></label>
+          <label>排除关键词<input value={targetExclude} onChange={(e: any) => setTargetExclude(e.target.value)} placeholder="外包,销售" /></label>
+          <label>最低月薪（K）<input type="number" min="0" value={targetSalaryMin} onChange={(e: any) => setTargetSalaryMin(e.target.value)} /></label>
+          <label>最高月薪（K）<input type="number" min="0" value={targetSalaryMax} onChange={(e: any) => setTargetSalaryMax(e.target.value)} /></label>
+          <label>经验要求<input value={targetExperience} onChange={(e: any) => setTargetExperience(e.target.value)} placeholder="3-5 年" /></label>
+          <label>学历要求<input value={targetEducation} onChange={(e: any) => setTargetEducation(e.target.value)} placeholder="本科" /></label>
+          <label>行业<input value={targetIndustries} onChange={(e: any) => setTargetIndustries(e.target.value)} placeholder="AI,互联网" /></label>
+          <label>公司规模<input value={targetCompanySizes} onChange={(e: any) => setTargetCompanySizes(e.target.value)} placeholder="500-999人,1000人以上" /></label>
+          <label>工作方式<input value={targetWorkModes} onChange={(e: any) => setTargetWorkModes(e.target.value)} placeholder="现场,混合,远程" /></label>
+          <label>招聘类型<select value={targetCandidateType} onChange={(e: any) => setTargetCandidateType(e.target.value)}><option>社招</option><option>校招</option><option>实习</option></select></label>
+          <label>岗位性质<select value={targetJobType} onChange={(e: any) => setTargetJobType(e.target.value)}><option>全职</option><option>兼职</option><option>实习</option></select></label>
+        </div>
+        <button onClick={() => createSearchTarget().catch((err) => setError(String(err)))} disabled={!targetName.trim() || !targetRoles.trim()}>
+          保存求职目标
+        </button>
+        <div className="divider" />
+        <h3>目标公司</h3>
+        <div className="filter-grid">
+          <label>公司名称<input value={companyName} onChange={(e: any) => setCompanyName(e.target.value)} /></label>
+          <label>官网 URL<input value={companyOfficialUrl} onChange={(e: any) => setCompanyOfficialUrl(e.target.value)} placeholder="https://company.example" /></label>
+          <label>Career URL（可选）<input value={companyCareerUrl} onChange={(e: any) => setCompanyCareerUrl(e.target.value)} placeholder="https://company.example/careers" /></label>
+          <label>公开搜索服务<input value={searchBaseUrl} onChange={(e: any) => setSearchBaseUrl(e.target.value)} placeholder="本地 SearXNG endpoint" /></label>
+          <label>招聘平台预留模式<select value={platformMode} onChange={(e: any) => setPlatformMode(e.target.value)}><option value="">暂不加入</option><option value="condition_form">条件表单</option><option value="search_url">搜索 URL</option><option value="current_page">当前页采集</option></select></label>
+          <label>招聘平台<select value={platformConnector} onChange={(e: any) => setPlatformConnector(e.target.value)}><option value="boss_browser">BOSS 直聘</option><option value="liepin_browser">猎聘</option><option value="zhaopin_browser">智联招聘</option></select></label>
+          {platformMode === "search_url" && <label>平台搜索 URL<input value={platformSearchUrl} onChange={(e: any) => setPlatformSearchUrl(e.target.value)} placeholder="在平台筛选后复制搜索页 URL" /></label>}
+        </div>
+        <div className="button-row">
+          <button className="secondary-button" onClick={() => createTargetCompany().catch((err) => setError(String(err)))} disabled={!companyName.trim()}>
+            添加目标公司
+          </button>
+          <button onClick={() => createSearchPlan().catch((err) => setError(String(err)))} disabled={!searchTargets.length}>
+            生成搜索计划
+          </button>
+        </div>
+        {searchTargets.map((target) => <p className="muted compact-item" key={target.id}>{target.name} / {target.roles.join("、")} / {target.cities.join("、") || "不限城市"}</p>)}
+        {targetCompanies.map((company) => <p className="muted compact-item" key={company.id}>{company.name} / {company.career_url || company.official_url || "待发现官网"}</p>)}
+        {searchPlans.map((plan) => (
+          <article className="item" key={plan.id}>
+            <h3>{plan.name}</h3>
+            <p className="muted">{plan.status} / {plan.steps.length} steps / 最多访问约 {plan.estimated_pages} 页</p>
+            <button onClick={() => executeSearchPlan(plan.id).catch((err) => setError(String(err)))} disabled={plan.status === "running"}>执行计划</button>
+            {plan.steps.map((step) => (
+              <p className="muted compact-item" key={step.id}>
+                {step.status} / {step.label} / {step.result_count} results
+                {step.requires_user_action && ` / ${step.user_action_reason}`}
+                {step.error && ` / ${step.error}`}
+              </p>
+            ))}
+          </article>
+        ))}
+        </div>
+        <div className={searchMode === "browser" ? "mode-panel" : "mode-panel is-hidden"}>
+        <div className="divider" />
+        <h3>已登录浏览器桥接</h3>
+        <p className="muted">先加载项目中的 <code>browser-extension</code> 目录，再生成配对 Token。Token 只显示这一次。</p>
+        <div className="button-row">
+          <button className="secondary-button" onClick={() => createBrowserPairing().catch((err) => setError(String(err)))}>生成扩展配对 Token</button>
+          <button className="secondary-button" onClick={() => createCurrentPageTask().catch((err) => setError(String(err)))}>创建当前页采集任务</button>
+        </div>
+        {browserPairing && (
+          <div className="report-block">
+            <p><strong>本地 API：</strong> {browserPairing.server_url}</p>
+            <p><strong>配对 Token：</strong></p>
+            <pre>{browserPairing.token}</pre>
+            <p className="muted">有效期至 {browserPairing.expires_at}。请复制到扩展弹窗，不要发送给其他人。</p>
+          </div>
+        )}
+        {browserTasks.map((task) => (
+          <article className="item compact-item" key={task.id}>
+            <h3>{task.platform} / {task.mode}</h3>
+            <p className="muted">{task.status} / page {task.page_number} / captured {task.captured_count}/{task.max_jobs}</p>
+            {task.user_action_reason && <p className="error-text">等待操作：{task.user_action_reason}</p>}
+            {task.status === "waiting_user" && <button className="secondary-button" onClick={() => resumeBrowserTask(task.id).catch((err) => setError(String(err)))}>我已处理，恢复任务</button>}
+          </article>
+        ))}
+        </div>
+      </section>}
+
+      {activeView === "search" && searchMode === "import" && <section className="panel page-enter">
         <h2>批量采集任务</h2>
         <div className="row">
           <label>
@@ -1231,7 +1772,7 @@ function App() {
           </button>
           {tasks.map((task) => (
             <button className="secondary-button" key={task.id} onClick={() => loadTask(task.id).catch((err) => setError(String(err)))}>
-              {task.name} 路 {task.status} 路 {task.imported_count}/{task.found_count}
+              {task.name} · {task.status} · {task.imported_count}/{task.found_count}
             </button>
           ))}
         </div>
@@ -1241,20 +1782,20 @@ function App() {
             <button className="secondary-button" onClick={() => rerunTask(selectedTask.id).catch((err) => setError(String(err)))} disabled={selectedTask.status === "running"}>
               Rerun unfinished
             </button>
-            <p>{selectedTask.status} 路 imported {selectedTask.imported_count} 路 parsed jobs {selectedTask.parsed_job_count}</p>
+            <p>{selectedTask.status} · imported {selectedTask.imported_count} · parsed jobs {selectedTask.parsed_job_count}</p>
             {selectedTask.errors.length > 0 && <pre>{selectedTask.errors.join("\n")}</pre>}
             {selectedTask.items?.map((item) => (
               <article className="item" key={item.id}>
-                <p>{item.status} 路 {item.source_url}</p>
+                <p>{item.status} · {item.source_url}</p>
                 {item.job_post_id && <p className="muted">job: {item.job_post_id}</p>}
                 {item.error && <p className="error-text">{item.error}</p>}
               </article>
             ))}
           </div>
         )}
-      </section>
+      </section>}
 
-      <section className="panel">
+      {activeView === "resume" && <section className="panel page-enter">
         <h2>匹配分析</h2>
         <div className="row">
           <label>
@@ -1294,11 +1835,11 @@ function App() {
             生成准备建议
           </button>
         </div>
-      </section>
+      </section>}
 
-      <section className="grid">
+      {activeView === "apply" && <section className="grid page-enter">
         <div className="panel">
-          <h2>Application Tracker</h2>
+          <h2>投递记录</h2>
           <div className="row application-row">
             <label>
               Status
@@ -1326,7 +1867,7 @@ function App() {
               const job = jobs.find((candidate) => candidate.id === item.job_post_id);
               return (
                 <button className="secondary-button" key={item.id} onClick={() => loadApplicationRecord(item.id).catch((err) => setError(String(err)))}>
-                  {(job?.title ?? item.job_post_id).slice(0, 42)} 路 {item.status}
+                  {(job?.title ?? item.job_post_id).slice(0, 42)} · {item.status}
                 </button>
               );
             })}
@@ -1334,11 +1875,11 @@ function App() {
         </div>
 
         <div className="panel">
-          <h2>Application Package</h2>
+          <h2>投递材料</h2>
           {selectedApplication ? (
             <div>
               <p className="muted">
-                {selectedApplication.status} 路 job {selectedApplication.job_post_id}
+                {selectedApplication.status} · job {selectedApplication.job_post_id}
               </p>
               <div className="button-row">
                 <button className="secondary-button" onClick={() => updateApplicationRecord().catch((err) => setError(String(err)))}>
@@ -1395,7 +1936,7 @@ function App() {
                   <article className="item compact-item" key={item.id}>
                     <h3>{item.title}</h3>
                     <p className="muted">
-                      {item.event_type} 路 {item.status}{item.due_at ? ` 路 due ${item.due_at}` : ""}
+                      {item.event_type} · {item.status}{item.due_at ? ` · due ${item.due_at}` : ""}
                     </p>
                     {item.note && <p>{item.note}</p>}
                     <div className="button-row">
@@ -1453,7 +1994,7 @@ function App() {
               {resumeExport && (
                 <div className="report-block">
                   <h3>Resume Draft Export</h3>
-                  <p className="muted">{resumeExport.format} 路 {resumeExport.content_path}</p>
+                  <p className="muted">{resumeExport.format} · {resumeExport.content_path}</p>
                   <pre>{resumeExport.content_text}</pre>
                 </div>
               )}
@@ -1463,7 +2004,7 @@ function App() {
                   <p className="muted">No-fabrication guardrail: direct edits require confirmed facts.</p>
                   <ReportBlock
                     title="Direct edits"
-                    items={resumeOptimization.direct_edits.map((item) => `${item.section} 路 ${item.action} 路 ${item.text} 路 ${item.reason}`)}
+                    items={resumeOptimization.direct_edits.map((item) => `${item.section} · ${item.action} · ${item.text} · ${item.reason}`)}
                   />
                   <div className="report-block">
                     <h3>Needs confirmation</h3>
@@ -1480,7 +2021,7 @@ function App() {
                   </div>
                   <ReportBlock
                     title="Forbidden claims"
-                    items={resumeOptimization.forbidden_claims.map((item) => `${item.section} 路 ${item.action} 路 ${item.text} 路 ${item.reason}`)}
+                    items={resumeOptimization.forbidden_claims.map((item) => `${item.section} · ${item.action} · ${item.text} · ${item.reason}`)}
                   />
                 </div>
               )}
@@ -1489,11 +2030,11 @@ function App() {
             <p className="muted">Create or select an application to generate a local, source-linked package.</p>
           )}
         </div>
-      </section>
+      </section>}
 
-      <section className="grid">
-        <div className="panel">
-          <h2>Evidence Search</h2>
+      {(activeView === "prepare" || activeView === "settings") && <section className="grid page-enter">
+        {activeView === "prepare" && <div className="panel">
+          <h2>证据检索</h2>
           <label>
             问题或关键词
             <input value={searchQuery} onChange={(e: any) => setSearchQuery(e.target.value)} placeholder="Redis MySQL 面试风险" />
@@ -1507,34 +2048,66 @@ function App() {
               {searchResult.citations.map((citation) => (
                 <article key={citation.evidence_item_id + citation.score} className="item">
                   <h3>{citation.title}</h3>
-                  <p>score: {citation.score} 路 credibility: {citation.credibility}</p>
+                  <p>score: {citation.score} · credibility: {citation.credibility}</p>
                   {citation.source_url && <a href={citation.source_url} target="_blank" rel="noreferrer">Source link</a>}
                   {citation.snapshot_path && <p className="muted">snapshot: {citation.snapshot_path}</p>}
                 </article>
               ))}
             </div>
           )}
-        </div>
+        </div>}
 
-        <div className="panel">
-          <h2>Connectors and Credibility</h2>
-          <h3>Connectors</h3>
-          <div className="tags">
-            {connectors.map((connector) => (
-              <span key={connector.name} title={connector.details ?? connector.requirements.join(", ")}>
-                {connector.name} 路 {connector.risk_level} 路 {connector.available ? "available" : "missing deps"}
-              </span>
-            ))}
+        {activeView === "settings" && <div className="panel panel-wide">
+          <div className="settings-section-nav" role="tablist" aria-label="设置类别">
+            <button className={settingsMode === "ai" ? "active" : ""} onClick={() => setSettingsMode("ai")}><strong>AI 服务</strong><small>厂商、密钥与数据授权</small></button>
+            <button className={settingsMode === "capabilities" ? "active" : ""} onClick={() => setSettingsMode("capabilities")}><strong>数据能力</strong><small>搜索、网页与文件支持</small></button>
+            <button className={settingsMode === "retrieval" ? "active" : ""} onClick={() => setSettingsMode("retrieval")}><strong>检索与来源</strong><small>本地索引与可信度</small></button>
           </div>
-          {connectors.filter((connector) => !connector.available).map((connector) => (
-            <p className="muted" key={`${connector.name}-details`}>
-              {connector.name}: {connector.details}
-            </p>
-          ))}
-          <h3>默认来源权重</h3>
+
+          {settingsMode === "capabilities" && <>
+          <div className="section-heading settings-intro">
+            <div><span className="eyebrow">当前环境</span><h2>数据能力</h2><p className="muted">这里显示系统现在能读取哪些资料。大多数功能已经可以直接使用。</p></div>
+            <div className="capability-summary"><strong>{connectors.filter((item) => item.available).length}</strong><span>/ {connectors.length} 项可用</span></div>
+          </div>
+
+          <div className="capability-groups">
+            {connectorGroups.map((group) => {
+              const groupItems = group.names.map((name) => connectors.find((item) => item.name === name)).filter(Boolean) as ConnectorInfo[];
+              return (
+                <section className="capability-group" key={group.title}>
+                  <header><div><h3>{group.title}</h3><p>{group.note}</p></div><span>{groupItems.filter((item) => item.available).length}/{groupItems.length}</span></header>
+                  <div className="capability-list">
+                    {groupItems.map((connector) => {
+                      const copy = connectorCopy[connector.name] ?? { label: connector.name, description: "本地数据读取能力。" };
+                      return (
+                        <div className={`capability-item ${connector.available ? "is-ready" : "needs-setup"}`} key={connector.name}>
+                          <span className="capability-dot" aria-hidden="true" />
+                          <div><strong>{copy.label}</strong><p>{copy.description}</p>{!connector.available && <small>{copy.fix ?? "需要补充本地依赖后才能使用。"}</small>}</div>
+                          <span className="capability-state">{connector.available ? "可用" : "待安装"}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+
+          <details className="technical-disclosure">
+            <summary>查看技术信息</summary>
+            <p>这些名称用于开发和排查问题，日常使用时不需要关注。</p>
+            {connectors.map((connector) => (
+              <code key={connector.name}>{connector.name} · {connector.risk_level} · {connector.available ? "available" : "missing dependencies"}{connector.details ? ` · ${connector.details}` : ""}</code>
+            ))}
+          </details>
+          </>}
+
+          {settingsMode === "retrieval" && <div className="settings-block settings-mode-content">
+          <h3>来源可信度</h3>
+          <p className="muted">控制不同来源在匹配和准备建议中的参考权重。通常保持默认即可。</p>
           {credibility && Object.entries(sourceTypeWeights).map(([key, value]) => (
             <label key={key}>
-              {key}
+              {sourceTypeLabels[key] ?? key}
               <input
                 type="number"
                 min="0"
@@ -1550,83 +2123,83 @@ function App() {
               保存来源权重
             </button>
           )}
-          {modelSettingsDraft && (
-            <div className="settings-block">
-              <h3>Model & Privacy</h3>
-              <label>
-                Provider
-                <select
-                  value={modelSettingsDraft.provider}
-                  onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, provider: e.target.value })}
-                >
-                  <option value="ollama">Ollama</option>
-                  <option value="lmstudio">LM Studio</option>
-                  <option value="openai_compatible">OpenAI Compatible</option>
-                </select>
-              </label>
-              <label>
-                Base URL
-                <input
-                  value={modelSettingsDraft.base_url}
-                  onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, base_url: e.target.value })}
-                />
-              </label>
-              <label>
-                Chat model
-                <input
-                  value={modelSettingsDraft.model}
-                  onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, model: e.target.value })}
-                />
-              </label>
-              <label>
-                Embedding model
-                <input
-                  value={modelSettingsDraft.embedding_model}
-                  onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, embedding_model: e.target.value })}
-                />
-              </label>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={modelSettingsDraft.local_only}
-                  onChange={(e: any) => setModelSettingsDraft((previous) => previous && {
-                    ...previous,
-                    local_only: e.target.checked,
-                    allow_remote_resume: e.target.checked ? false : previous.allow_remote_resume,
-                    allow_remote_evidence: e.target.checked ? false : previous.allow_remote_evidence,
-                  })}
-                />
-                Local only
-              </label>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={modelSettingsDraft.allow_remote_resume}
-                  disabled={modelSettingsDraft.local_only}
-                  onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, allow_remote_resume: e.target.checked })}
-                />
-                Allow remote resume processing
-              </label>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={modelSettingsDraft.allow_remote_evidence}
-                  disabled={modelSettingsDraft.local_only}
-                  onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, allow_remote_evidence: e.target.checked })}
-                />
-                Allow remote evidence processing
-              </label>
-              <button onClick={() => saveModelSettings().catch((err) => setError(String(err)))}>
-                Save model settings
-              </button>
-              {modelSettings && <p className="muted">Saved: {modelSettings.provider} 路 {modelSettings.model}</p>}
+          </div>}
+          {settingsMode === "ai" && modelSettingsDraft && (
+            <div className="settings-mode-content ai-service-block">
+              <div className="section-heading">
+                <div><span className="eyebrow">BYOK · 自带密钥</span><h3>AI 服务</h3><p className="muted">项目没有中转服务器。你的电脑会直接连接所选模型厂商。</p></div>
+                <span className={`connection-chip ${modelSettingsDraft.api_key_configured || selectedProviderPreset?.requires_api_key === false ? "connected" : ""}`}>
+                  {modelSettingsDraft.api_key_configured ? `已保存 ${modelSettingsDraft.api_key_masked ?? "密钥"}` : selectedProviderPreset?.requires_api_key === false ? "本地服务" : "尚未配置"}
+                </span>
+              </div>
+
+              <div className="privacy-ledger">
+                <div><span>密钥保存位置</span><strong>仅当前电脑</strong><p>{modelSettingsDraft.secret_storage === "system_keyring" ? "保存在操作系统钥匙串中。" : modelSettingsDraft.secret_storage === "protected_local_file" ? "保存在仅当前用户可读的本地文件中。" : "保存后不会写入项目数据库或发送给本项目作者。"}</p></div>
+                <div><span>内容处理位置</span><strong>{selectedProviderPreset?.region === "local" ? "当前电脑" : "模型厂商"}</strong><p>{selectedProviderPreset?.region === "local" ? "模型和求职资料都不离开本机。" : "启用具体授权后，相关资料会直接发送给你选择的模型厂商。"}</p></div>
+              </div>
+
+              <div className="ai-config-grid">
+                <label>
+                  模型服务商
+                  <select value={modelSettingsDraft.provider} onChange={(e: any) => selectModelProvider(e.target.value)}>
+                    <optgroup label="中国大陆">
+                      {providerPresets.filter((item) => item.region === "mainland").map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                    </optgroup>
+                    <optgroup label="海外服务">
+                      {providerPresets.filter((item) => item.region === "global").map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                    </optgroup>
+                    <optgroup label="本地与自定义">
+                      {providerPresets.filter((item) => item.region === "local" || item.region === "custom").map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                    </optgroup>
+                  </select>
+                  {selectedProviderPreset && <small>{selectedProviderPreset.description}</small>}
+                </label>
+                <label>
+                  模型名称
+                  <input value={modelSettingsDraft.model} onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, model: e.target.value })} placeholder="填写模型 ID" />
+                  <small>已填入推荐值，也可以按厂商文档修改。</small>
+                </label>
+              </div>
+
+              {selectedProviderPreset?.requires_api_key !== false && (
+                <label className="api-key-field">
+                  API Key
+                  <div className="secret-input-row">
+                    <input type="password" autoComplete="off" value={apiKeyDraft} onChange={(e: any) => setApiKeyDraft(e.target.value)} placeholder={modelSettingsDraft.api_key_configured ? "已保存；留空表示不修改" : "粘贴 API Key"} />
+                    {selectedProviderPreset?.console_url && <a className="link-button" href={selectedProviderPreset.console_url} target="_blank" rel="noreferrer">获取 Key</a>}
+                  </div>
+                  <small>密钥只交给本机后端保存，页面刷新后不会再次读取明文。</small>
+                </label>
+              )}
+
+              {selectedProviderPreset?.region !== "local" && (
+                <fieldset className="data-permissions">
+                  <legend>允许发送给模型厂商的内容</legend>
+                  <label className="checkbox-row"><input type="checkbox" checked={modelSettingsDraft.allow_remote_resume} onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, local_only: false, allow_remote_resume: e.target.checked })} />简历内容，用于匹配分析和措辞建议</label>
+                  <label className="checkbox-row"><input type="checkbox" checked={modelSettingsDraft.allow_remote_evidence} onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, local_only: false, allow_remote_evidence: e.target.checked })} />岗位、面经和笔记，用于检索与准备建议</label>
+                  <p>未勾选的资料不会发送。连接测试只发送“只回复 OK”，不包含任何求职数据。</p>
+                </fieldset>
+              )}
+
+              <details className="technical-disclosure ai-advanced">
+                <summary>高级连接设置</summary>
+                <label>服务地址<input value={modelSettingsDraft.base_url} onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, base_url: e.target.value })} /></label>
+                <label>向量模型<input value={modelSettingsDraft.embedding_model} onChange={(e: any) => setModelSettingsDraft((previous) => previous && { ...previous, embedding_model: e.target.value })} /></label>
+              </details>
+
+              <div className="button-row ai-actions">
+                <button onClick={() => saveModelSettings().catch((err) => setError(String(err)))}>保存配置</button>
+                <button className="secondary-button" onClick={() => saveAndTestModelSettings().catch((err) => setError(String(err)))} disabled={selectedProviderPreset?.requires_api_key !== false && !apiKeyDraft.trim() && !modelSettingsDraft.api_key_configured}>保存并测试连接</button>
+                {modelSettingsDraft.api_key_configured && <button className="secondary-button danger-button" onClick={() => deleteSavedApiKey().catch((err) => setError(String(err)))}>删除密钥</button>}
+              </div>
+              {modelConnectionTest && <p className="connection-result"><span className="status-dot" />{modelConnectionTest.message} · {modelConnectionTest.model} · {modelConnectionTest.latency_ms} ms</p>}
             </div>
           )}
-          {ragSettingsDraft && (
+          {settingsMode === "retrieval" && ragSettingsDraft && (
             <div className="settings-block">
-              <h3>RAG Index</h3>
+              <h3>本地检索索引</h3>
               <label>
-                Retriever
+                检索方式
                 <select
                   value={ragSettingsDraft.retriever}
                   onChange={(e: any) => setRagSettingsDraft((previous) => previous && {
@@ -1636,40 +2209,40 @@ function App() {
                     embedding_provider: e.target.value === "lexical" ? "none" : (previous.embedding_provider === "none" ? "local_hash" : previous.embedding_provider),
                   })}
                 >
-                  <option value="lexical">Lexical</option>
-                  <option value="hybrid">Hybrid</option>
-                  <option value="vector">Vector</option>
+                  <option value="lexical">关键词检索</option>
+                  <option value="hybrid">混合检索</option>
+                  <option value="vector">向量检索</option>
                 </select>
               </label>
               <label>
-                Vector store
+                向量存储
                 <select
                   value={ragSettingsDraft.vector_store}
                   disabled={ragSettingsDraft.retriever === "lexical"}
                   onChange={(e: any) => setRagSettingsDraft((previous) => previous && { ...previous, vector_store: e.target.value })}
                 >
-                  <option value="none">None</option>
-                  <option value="sqlite">SQLite local</option>
+                  <option value="none">不使用</option>
+                  <option value="sqlite">本机 SQLite</option>
                   <option value="qdrant">Qdrant</option>
                   <option value="chroma">Chroma</option>
                 </select>
               </label>
               <label>
-                Embedding provider
+                向量服务
                 <select
                   value={ragSettingsDraft.embedding_provider}
                   disabled={ragSettingsDraft.retriever === "lexical"}
                   onChange={(e: any) => setRagSettingsDraft((previous) => previous && { ...previous, embedding_provider: e.target.value })}
                 >
-                  <option value="none">None</option>
-                  <option value="local_hash">Local hash</option>
+                  <option value="none">不使用</option>
+                  <option value="local_hash">本机轻量索引</option>
                   <option value="ollama">Ollama</option>
                   <option value="lmstudio">LM Studio</option>
                   <option value="openai_compatible">OpenAI Compatible</option>
                 </select>
               </label>
               <label>
-                Embedding model
+                向量模型
                 <input
                   value={ragSettingsDraft.embedding_model ?? ""}
                   disabled={ragSettingsDraft.retriever === "lexical"}
@@ -1677,7 +2250,7 @@ function App() {
                 />
               </label>
               <label>
-                Top K
+                最多返回条数
                 <input
                   type="number"
                   min="1"
@@ -1687,7 +2260,7 @@ function App() {
                 />
               </label>
               <label>
-                Min score
+                最低相关度
                 <input
                   type="number"
                   min="0"
@@ -1699,26 +2272,26 @@ function App() {
               </label>
               <div className="button-row">
                 <button onClick={() => saveRagSettings().catch((err) => setError(String(err)))}>
-                  Save RAG settings
+                  保存检索设置
                 </button>
                 <button className="secondary-button" onClick={() => rebuildRagIndex().catch((err) => setError(String(err)))}>
-                  Rebuild index
+                  重建索引
                 </button>
               </div>
               {ragStatus && (
                 <p className="muted">
-                  Index: {ragStatus.index.status} 路 chunks {ragStatus.index.chunk_count} 路 retriever {ragStatus.index.retriever}
-                  {"indexed_chunk_count" in ragStatus.index.metadata && <> 路 indexed {String(ragStatus.index.metadata.indexed_chunk_count)}</>}
+                  索引状态：{ragStatus.index.status} · {ragStatus.index.chunk_count} 个资料片段 · {ragStatus.index.retriever}
+                  {"indexed_chunk_count" in ragStatus.index.metadata && <> · 已索引 {String(ragStatus.index.metadata.indexed_chunk_count)}</>}
                 </p>
               )}
             </div>
           )}
-        </div>
-      </section>
+        </div>}
+      </section>}
 
-      <section className="grid">
-        <div className="panel">
-          <h2>Jobs</h2>
+      {(activeView === "search" || activeView === "library") && <section className="grid page-enter">
+        {activeView === "search" && <div className="panel panel-wide">
+          <h2>岗位档案</h2>
           <div className="filter-grid">
             <input value={jobFilter.q} onChange={(e: any) => setJobFilter((previous) => ({ ...previous, q: e.target.value }))} placeholder="keyword" />
             <input value={jobFilter.company} onChange={(e: any) => setJobFilter((previous) => ({ ...previous, company: e.target.value }))} placeholder="company" />
@@ -1735,26 +2308,29 @@ function App() {
           {jobs.map((job) => (
             <article key={job.id} className="item">
               <h3>{job.title}</h3>
-              <p>{[job.company_name_raw, job.city, job.salary_text, job.education, job.experience].filter(Boolean).join(" 路 ")}</p>
+              <p>{[job.company_name_raw, job.city, job.salary_text, job.education, job.experience].filter(Boolean).join(" · ")}</p>
               <p className="muted">status: {job.status}</p>
               <div className="tags">{job.skills.map((skill) => <span key={skill}>{skill}</span>)}</div>
               <div className="button-row">
+                <button onClick={() => addJobToTargets(job.id).catch((err) => setError(String(err)))}>
+                  {targetJobs.some((item) => item.job_post_id === job.id) ? "打开目标岗位" : "加入目标"}
+                </button>
                 <button className="secondary-button" onClick={() => loadJobVersions(job.id).catch((err) => setError(String(err)))}>
-                  Versions
+                  查看版本
                 </button>
               </div>
               {jobVersions[job.id]?.map((version) => (
                 <p className="muted compact-item" key={version.id}>
-                  {version.observed_at} 路 {version.title} 路 {version.snapshot.skills?.join(", ") || "no skills"} 路 evidence {version.evidence_item_id}
+                  {version.observed_at} · {version.title} · {version.snapshot.skills?.join(", ") || "no skills"} · evidence {version.evidence_item_id}
                 </p>
               ))}
               {job.source_url && <a href={job.source_url} target="_blank" rel="noreferrer">Source link</a>}
             </article>
           ))}
-        </div>
+        </div>}
 
-        <div className="panel">
-          <h2>Evidence</h2>
+        {activeView === "library" && <div className="panel panel-wide">
+          <h2>原始资料</h2>
           <div className="filter-grid">
             <input value={evidenceFilter.q} onChange={(e: any) => setEvidenceFilter((previous) => ({ ...previous, q: e.target.value }))} placeholder="keyword" />
             <select value={evidenceFilter.item_type} onChange={(e: any) => setEvidenceFilter((previous) => ({ ...previous, item_type: e.target.value }))}>
@@ -1810,14 +2386,14 @@ function App() {
               </button>
             </article>
           ))}
-        </div>
-      </section>
+        </div>}
+      </section>}
 
-      <section className="panel">
+      {activeView === "prepare" && <section className="panel page-enter">
         <h2>面试/笔试情报</h2>
         {interviewReports.map((item) => (
           <article key={item.id} className="item">
-            <h3>{[item.company, item.role].filter(Boolean).join(" 路 ") || "面经报告"}</h3>
+            <h3>{[item.company, item.role].filter(Boolean).join(" · ") || "面经报告"}</h3>
             <p>confidence: {item.confidence_score}</p>
             <div className="tags">{item.stages.map((stage) => <span key={stage}>{stage}</span>)}</div>
             <div className="tags">{item.topics.map((topic) => <span key={topic}>{topic}</span>)}</div>
@@ -1828,14 +2404,14 @@ function App() {
             )}
           </article>
         ))}
-      </section>
+      </section>}
 
-      <section className="panel">
+      {activeView === "prepare" && <section className="panel page-enter">
         <h2>准备建议</h2>
         {(prepReport ? [prepReport] : preparationReports).map((item) => (
           <article key={item.id} className="item">
-            <h3>Preparation 路 confidence {item.confidence_score}</h3>
-            {item.scope?.interview_scope && <p className="muted">scope: {String(item.scope.interview_scope)}</p>}
+            <h3>Preparation · confidence {item.confidence_score}</h3>
+            {Boolean(item.scope?.interview_scope) && <p className="muted">scope: {String(item.scope?.interview_scope)}</p>}
             <ReportBlock title="准备重点" items={item.focus_topics} />
             <ReportBlock title="Risk items" items={item.risk_items} />
             <ReportBlock title="行动建议" items={item.action_items} />
@@ -1844,7 +2420,7 @@ function App() {
                 <h3>证据来源</h3>
                 {item.citations.map((citation) => (
                   <p key={citation.evidence_item_id + citation.credibility}>
-                    {citation.title} 路 credibility {citation.credibility}
+                    {citation.title} · credibility {citation.credibility}
                     {citation.source_url && <> / <a href={citation.source_url} target="_blank" rel="noreferrer">Source link</a></>}
                   </p>
                 ))}
@@ -1852,20 +2428,20 @@ function App() {
             )}
           </article>
         ))}
-      </section>
+      </section>}
 
-      {report && (
-        <section className="panel">
-          <h2>Gap Report 路 {report.total_score}/100</h2>
+      {activeView === "resume" && report && (
+        <section className="panel page-enter">
+          <h2>Gap 报告 · {report.total_score}/100</h2>
           <ReportBlock title="匹配证据" items={report.matched_evidence} />
           <ReportBlock title="Hard gaps" items={report.hard_gaps} />
           <ReportBlock title="Skill gaps" items={report.skill_gaps} />
           <ReportBlock title="证据缺口" items={report.evidence_gaps} />
           <ReportBlock title="面试风险" items={report.interview_risks} />
-          <ReportBlock title="寤鸿鍔ㄤ綔" items={report.recommendations} />
+          <ReportBlock title="建议动作" items={report.recommendations} />
         </section>
       )}
-    </main>
+    </AppShell>
   );
 }
 
@@ -1873,7 +2449,7 @@ function ReportBlock({ title, items }: { title: string; items: string[] }) {
   return (
     <div className="report-block">
       <h3>{title}</h3>
-      {items.length ? <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul> : <p className="muted">鏆傛棤</p>}
+      {items.length ? <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul> : <p className="muted">暂无</p>}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import asyncio
 import shutil
 import json
 import threading
@@ -13,7 +14,7 @@ os.environ.setdefault("LOCAL_JOB_AGENT_DATA_DIR", str(TEST_DATA_DIR))
 from app.credibility.scoring import CredibilityInput, score_credibility
 from app.credibility.service import ensure_default_profile, update_default_source_type_weights
 from app.connectors import default_connector_registry
-from app.connectors.base import RawFetchResult
+from app.connectors.base import RawFetchResult, SearchQuery
 from app.connectors.company_career import CompanyCareerConnector
 from app.connectors.documents import document_connector_status, extract_document_text, fetch_extracted_document
 from app.connectors.url import html_to_text
@@ -25,6 +26,7 @@ from app.evidence.structured_import import import_structured_evidence_file
 from app.applications.service import apply_resume_optimization, create_application, create_application_event, generate_application_materials, generate_browser_assist, generate_resume_export, generate_resume_optimization, list_application_events, update_application_event
 from app.interview.service import create_interview_report_from_evidence, list_interview_reports
 from app.jobs.service import list_job_versions, list_jobs, parse_evidence_as_job
+from app.jobs.parser import parse_job_text
 from app.matching.service import analyze_match
 from app.memory.service import list_memory_items, update_memory_item, upsert_memory_item
 from app.preparation.service import create_preparation_report
@@ -41,6 +43,42 @@ from app.schemas.tasks import CompanyCareerTaskRequest, JobBoardSearchTaskReques
 from app.settings.model_settings import ensure_default_model_settings, update_default_model_settings
 from app.tasks.service import create_article_url_batch_task, create_company_career_task, create_interview_source_batch_task, create_job_board_batch_task, create_job_board_search_task, create_url_batch_task, get_task, recover_unfinished_tasks, rerun_task, run_url_batch_task
 from app.tasks.worker import run_worker_once
+from app.schemas.search_agent import JobSearchTargetUpsert, SearchPlanCreateRequest, TargetCompanyUpsert
+from app.search_agent.service import create_plan, execute_plan, get_plan, upsert_company, upsert_target
+from app.tasks.repository import SearchTaskRepository
+from app.connectors.http_safety import validate_public_http_url
+from app.connectors.web_job_search import WebJobSearchConnector
+from app.browser.service import (
+    authenticate_browser,
+    capture_job,
+    claim_next_task,
+    complete_task,
+    create_browser_task,
+    create_pairing,
+    heartbeat_task,
+    list_browser_tasks,
+    pause_task,
+    resume_task,
+)
+from app.schemas.browser import BrowserCaptureRequest, BrowserTaskCreateRequest
+from app.llm import client as llm_client
+from app.llm import secrets as llm_secrets
+from app.llm.client import ModelConnection
+from app.llm.providers import list_provider_presets
+from app.target_jobs.service import (
+    analyze_target_job,
+    build_interview_queries,
+    create_interview_search,
+    create_target_job,
+    get_workspace,
+    prepare_target_job,
+)
+
+
+def test_job_parser_recognizes_mainland_brand_company_name() -> None:
+    parsed = parse_job_text("字节跳动 大模型应用开发工程师\n北京\n岗位要求：Python、LLM、RAG")
+
+    assert parsed.company_name_raw == "字节跳动"
 
 
 def test_evidence_job_resume_match_and_search_flow() -> None:
@@ -880,6 +918,7 @@ def test_job_board_search_task_discovers_public_listing_jobs() -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
+        os.environ["LOCAL_JOB_AGENT_ALLOW_PRIVATE_URLS"] = "1"
         base_url = f"http://127.0.0.1:{server.server_port}"
         task = create_job_board_search_task(
             JobBoardSearchTaskRequest(
@@ -899,6 +938,7 @@ def test_job_board_search_task_discovers_public_listing_jobs() -> None:
         assert task.parsed_job_count == 2
         assert {job.source_url for job in jobs} == {f"{base_url}/jobs/backend-python", f"{base_url}/jobs/frontend-react"}
     finally:
+        os.environ.pop("LOCAL_JOB_AGENT_ALLOW_PRIVATE_URLS", None)
         server.shutdown()
         server.server_close()
 
@@ -965,6 +1005,73 @@ def test_preparation_report_combines_match_and_interview_evidence() -> None:
     assert prep.action_items
     assert prep.citations
     assert any("Redis" in item or "Docker" in item for item in prep.risk_items + prep.action_items + prep.focus_topics)
+
+
+def test_target_job_workspace_links_match_interviews_and_preparation() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    job_evidence = import_text_evidence(
+        TextImportRequest(
+            title="字节跳动大模型应用开发工程师",
+            text="字节跳动 大模型应用开发工程师\n岗位要求：Python RAG Redis Docker",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(job_evidence.id)
+    resume = import_resume(ResumeImportRequest(name="岗位定向简历", text="Python 工程师，做过 RAG 应用。"))
+    interview_evidence = import_text_evidence(
+        TextImportRequest(
+            title="字节跳动大模型应用开发面经",
+            text="字节跳动 大模型应用开发\n一面\n1. 如何评估 RAG 的召回效果？\n二面\nQ: Redis 缓存如何保证一致性？",
+            source_url="https://www.nowcoder.com/discuss/123456",
+            source_type="forum_interview",
+            item_type="interview_exp",
+        )
+    )
+    create_interview_report_from_evidence(interview_evidence.id)
+
+    target = create_target_job(job.id, resume.id, "considering", 3, None)
+    match = analyze_target_job(target.id)
+    prep = prepare_target_job(target.id)
+    workspace = get_workspace(target.id)
+
+    assert match.total_score >= 0
+    assert prep.action_items
+    assert job.company_name_raw == "字节跳动"
+    assert workspace.target_job.job["title"] == job.title
+    assert workspace.latest_match and workspace.latest_match["job_post_id"] == job.id
+    assert workspace.interview_intelligence["evidence_count"] == 1
+    assert workspace.interview_intelligence["questions"]
+    assert workspace.interview_intelligence["items"][0]["source_url"].startswith("https://www.nowcoder.com/")
+    assert workspace.latest_preparation and workspace.latest_preparation["id"] == prep.id
+
+
+def test_target_interview_search_creates_bounded_nowcoder_browser_tasks() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(
+        TextImportRequest(
+            title="Acme Backend Engineer",
+            text="Acme Company Backend Engineer\nRequirements: Python Redis",
+            source_type="manual_text",
+            item_type="job_post",
+        )
+    )
+    job = parse_evidence_as_job(evidence.id)
+    target = create_target_job(job.id, None, "considering", 0, None)
+    run = create_interview_search(target.id)
+
+    assert len(build_interview_queries("Acme Company", "高级 Backend Engineer")) == 4
+    assert len(run.queries) == 4
+    assert len(run.browser_task_ids) == 4
+    assert all(item["source"] == "nowcoder" and item["page_limit"] == 3 for item in run.queries)
+    tasks = list_browser_tasks()
+    nowcoder_tasks = [item for item in tasks if item.platform == "nowcoder"]
+    assert len(nowcoder_tasks) == 4
+    assert all(item.query["artifact_kind"] == "interview_experience" for item in nowcoder_tasks)
 
 
 def test_preparation_report_filters_explicit_other_company_interviews() -> None:
@@ -1053,7 +1160,8 @@ def test_model_settings_enforce_local_privacy() -> None:
         )
     )
 
-    assert defaults["local_only"] is True
+    assert defaults["provider"] == "deepseek"
+    assert defaults["local_only"] is False
     assert updated["local_only"] is True
     assert updated["allow_remote_resume"] is False
     assert updated["allow_remote_evidence"] is False
@@ -1953,6 +2061,8 @@ def test_sqlite_vector_rag_can_use_ollama_embedding_endpoint() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
         thread.join(timeout=5)
 
     assert status.index.status == "ready"
@@ -2003,3 +2113,370 @@ def test_remote_embedding_endpoint_requires_remote_evidence_permission() -> None
     assert status.index.status == "embedding_error"
     assert status.index.metadata["fallback"] is True
     assert "allow_remote_evidence" in status.index.metadata["error"]
+
+
+def test_job_search_agent_builds_company_public_and_platform_steps() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(
+        JobSearchTargetUpsert(
+            name="上海 Java 社招", roles=["Java 后端", "服务端开发"], cities=["上海"],
+            salary_min_k=20, salary_max_k=35, candidate_type="社招",
+            include_keywords=["AI"], exclude_keywords=["外包"],
+        )
+    )
+    company = upsert_company(
+        TargetCompanyUpsert(
+            name="Acme", aliases=["Acme China"], official_url="https://example.com",
+            career_url="https://example.com/careers", target_keywords=["backend"],
+        )
+    )
+
+    plan = create_plan(
+        SearchPlanCreateRequest(
+            target_id=target.id, company_ids=[company.id], include_public_search=True,
+            max_results_per_step=10, max_pages_per_company=8, max_depth=2,
+            rate_limit_seconds=0.2, platform_modes=["condition_form"],
+        )
+    )
+
+    assert any(step.connector_id == "company_career" for step in plan.steps)
+    assert len([step for step in plan.steps if step.connector_id == "web_job_search"]) == 2
+    platform_steps = [step for step in plan.steps if step.connector_id.endswith("_browser")]
+    assert len(platform_steps) == 3
+    assert all(step.requires_user_action for step in platform_steps)
+    assert plan.estimated_pages == 28
+
+
+def test_platform_only_search_plan_pauses_for_user_action() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="目标", roles=["后端"]))
+    plan = create_plan(
+        SearchPlanCreateRequest(target_id=target.id, include_public_search=False, platform_modes=["current_page"])
+    )
+
+    executed = execute_plan(plan.id)
+
+    assert executed.status == "waiting_user"
+    assert all(step.status == "waiting_user" for step in executed.steps)
+    assert all("验证码" in (step.user_action_reason or "") for step in executed.steps)
+
+
+def test_company_career_connector_follows_limited_depth_navigation() -> None:
+    connector = CompanyCareerConnector()
+    pages = {
+        "https://example.com/careers": '<a href="/careers/engineering">Engineering</a>',
+        "https://example.com/careers/engineering": '<a href="/jobs/backend-python">Backend Python Engineer</a>',
+    }
+    connector.fetch_html = lambda url: pages[url]  # type: ignore[method-assign]
+
+    results = asyncio.run(
+        connector.search(
+            SearchQuery(
+                keyword="backend",
+                filters={
+                    "start_urls": ["https://example.com/careers"], "max_pages": 10,
+                    "max_depth": 2, "rate_limit_seconds": 0.2,
+                },
+            )
+        )
+    )
+
+    assert [item.url for item in results] == ["https://example.com/jobs/backend-python"]
+
+
+def test_task_repository_lease_prevents_duplicate_worker_claims() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    task = create_url_batch_task(
+        UrlBatchTaskRequest(name="lease test", urls=["https://example.com/jobs/1"]), auto_run=False
+    )
+    repository = SearchTaskRepository()
+
+    assert repository.claim(task.id, "worker-a", lease_seconds=120) is True
+    assert repository.claim(task.id, "worker-b", lease_seconds=120) is False
+    assert repository.heartbeat(task.id, "worker-a", lease_seconds=120) is True
+    repository.release(task.id, "worker-a")
+    assert repository.claim(task.id, "worker-b", lease_seconds=120) is True
+
+
+def test_url_collection_guardrail_rejects_private_addresses() -> None:
+    for url in ("file:///etc/passwd", "http://127.0.0.1/admin", "http://169.254.169.254/latest/meta-data"):
+        try:
+            validate_public_http_url(url)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected URL to be rejected: {url}")
+
+
+def test_web_fetch_import_preserves_html_snapshot_and_extracted_text() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_fetch_result(
+        RawFetchResult(
+            title="Acme Backend",
+            text="Acme Backend Engineer Requirements Python",
+            source_url="https://example.com/jobs/backend",
+            source_type="company_career",
+            item_type="job_post",
+            metadata={"connector": "company_career"},
+            raw_content="<html><body><h1>Acme Backend Engineer</h1><p>Requirements Python</p></body></html>",
+            raw_content_type="html",
+        )
+    )
+
+    raw = get_evidence_text(evidence.id, "raw")
+    snapshot = get_evidence_text(evidence.id, "snapshot")
+
+    assert raw.text == "Acme Backend Engineer Requirements Python"
+    assert "<h1>Acme Backend Engineer</h1>" in snapshot.text
+    assert snapshot.path.endswith(".html")
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT original_path, raw_text_path FROM raw_artifacts WHERE id=?", (evidence.artifact_id,)).fetchone()
+        original_path = Path(row["original_path"])
+        raw_text_path = Path(row["raw_text_path"])
+    finally:
+        conn.close()
+    delete_evidence(evidence.id)
+    assert not original_path.exists()
+    assert not raw_text_path.exists()
+    assert not Path(snapshot.path).exists()
+
+
+def test_search_plan_executes_public_discovery_into_evidence_and_job(monkeypatch) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    def fake_search(self, base_url, query, language, time_range):
+        assert "Java 后端" in query
+        assert "上海" in query
+        assert "-外包" in query
+        return {
+            "results": [
+                {
+                    "title": "Acme Java Backend Engineer",
+                    "url": "https://example.com/jobs/java-backend",
+                    "content": "20-35k Shanghai",
+                }
+            ]
+        }
+
+    async def fake_fetch(self, ref):
+        return RawFetchResult(
+            title=ref.title,
+            text="Acme Java Backend Engineer\n上海 20-35k\nRequirements: Java Spring Redis",
+            source_url=ref.url,
+            source_type="job_board",
+            item_type="job_post",
+            raw_content="<html><h1>Acme Java Backend Engineer</h1><p>Java Spring Redis</p></html>",
+            raw_content_type="html",
+        )
+
+    monkeypatch.setattr(WebJobSearchConnector, "request_search", fake_search)
+    monkeypatch.setattr(WebJobSearchConnector, "fetch", fake_fetch)
+    target = upsert_target(
+        JobSearchTargetUpsert(
+            name="Java 上海", roles=["Java 后端"], cities=["上海"], salary_min_k=20,
+            salary_max_k=35, experience="3-5年", exclude_keywords=["外包"],
+        )
+    )
+    plan = create_plan(SearchPlanCreateRequest(target_id=target.id, search_base_url="http://127.0.0.1:8080"))
+
+    completed = execute_plan(plan.id)
+
+    assert completed.status == "completed"
+    assert completed.steps[0].result_count == 1
+    assert completed.steps[0].task_id
+    jobs = list_jobs()
+    assert len(jobs) == 1
+    assert jobs[0].source_url == "https://example.com/jobs/java-backend"
+    snapshot = get_evidence_text(jobs[0].evidence_item_id, "snapshot")
+    assert snapshot.path.endswith(".html")
+
+
+def test_browser_task_pair_claim_pause_resume_capture_and_complete() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    pairing = create_pairing("test extension", 7)
+    pairing_id = authenticate_browser(pairing.token)
+    task = create_browser_task(
+        BrowserTaskCreateRequest(
+            platform="boss", mode="current_page", query={}, max_pages=1, max_jobs=1,
+        )
+    )
+
+    claimed = claim_next_task(pairing_id)
+    assert claimed is not None
+    assert claimed.id == task.id
+    assert claimed.status == "claimed"
+    running = heartbeat_task(task.id, pairing_id, page_number=1, discovered_count=1)
+    assert running.status == "running"
+    paused = pause_task(task.id, pairing_id, "captcha_required", "请处理验证码", {})
+    assert paused.status == "waiting_user"
+    assert paused.requires_user_action is True
+
+    resume_task(task.id)
+    claimed_again = claim_next_task(pairing_id)
+    assert claimed_again is not None and claimed_again.id == task.id
+    capture = capture_job(
+        task.id,
+        pairing_id,
+        BrowserCaptureRequest(
+            source_url="https://www.zhipin.com/job_detail/abc123.html",
+            title="Acme Java Backend Engineer",
+            text="Acme Java Backend Engineer\nRequirements: Java Spring Redis",
+            html="<html><body><h1>Acme Java Backend Engineer</h1></body></html>",
+            platform_job_id="abc123",
+            screenshot_data_url="data:image/png;base64,iVBORw0KGgo=",
+        ),
+    )
+    completed = complete_task(task.id, pairing_id, "completed", "done")
+
+    assert capture.evidence_item_id
+    assert capture.job_post_id
+    assert completed.status == "completed"
+    assert completed.captured_count == 1
+    assert len(completed.events) >= 6
+    conn = get_connection()
+    try:
+        screenshot_path = Path(conn.execute("SELECT screenshot_path FROM browser_captures WHERE id=?", (capture.id,)).fetchone()["screenshot_path"])
+    finally:
+        conn.close()
+    assert screenshot_path.exists()
+    delete_evidence(capture.evidence_item_id)
+    assert not screenshot_path.exists()
+
+
+def test_browser_capture_rejects_cross_platform_url() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    pairing = create_pairing("test extension", 7)
+    pairing_id = authenticate_browser(pairing.token)
+    task = create_browser_task(BrowserTaskCreateRequest(platform="boss", mode="current_page"))
+    claim_next_task(pairing_id)
+
+    try:
+        capture_job(
+            task.id,
+            pairing_id,
+            BrowserCaptureRequest(
+                source_url="https://evil.example/jobs/1",
+                title="Fake job",
+                text="Fake job text",
+                html="<html>fake</html>",
+            ),
+        )
+    except ValueError as exc:
+        assert "allowed boss domain" in str(exc)
+    else:
+        raise AssertionError("cross-platform capture URL should be rejected")
+
+
+def test_search_plan_platform_step_creates_ready_browser_task() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="BOSS Java", roles=["Java 后端"], cities=["上海"]))
+    plan = create_plan(
+        SearchPlanCreateRequest(
+            target_id=target.id,
+            include_public_search=False,
+            platform_modes=["search_url"],
+            platform_connectors=["boss_browser"],
+            platform_search_urls={"boss_browser": "https://www.zhipin.com/web/geek/job"},
+        )
+    )
+
+    executed = execute_plan(plan.id)
+    browser_tasks = list_browser_tasks()
+
+    assert executed.status == "waiting_user"
+    assert len(executed.steps) == 1
+    assert len(browser_tasks) == 1
+    assert browser_tasks[0].status == "ready"
+    assert browser_tasks[0].platform == "boss"
+    assert browser_tasks[0].query["source_url"] == "https://www.zhipin.com/web/geek/job"
+    pairing = create_pairing("plan extension", 7)
+    pairing_id = authenticate_browser(pairing.token)
+    claimed = claim_next_task(pairing_id)
+    assert claimed is not None
+    complete_task(claimed.id, pairing_id, "completed", "done")
+    assert get_plan(plan.id).status == "completed"
+
+
+def test_provider_presets_cover_mainland_global_and_local_services() -> None:
+    providers = {item["id"]: item for item in list_provider_presets()}
+
+    for provider_id in {"deepseek", "qwen", "zhipu", "moonshot", "doubao", "qianfan", "hunyuan", "minimax"}:
+        assert providers[provider_id]["region"] == "mainland"
+        assert providers[provider_id]["api_format"] == "openai"
+    assert providers["anthropic"]["api_format"] == "anthropic"
+    assert providers["gemini"]["region"] == "global"
+    assert providers["ollama"]["requires_api_key"] is False
+
+
+def test_api_key_is_kept_out_of_sqlite_and_masked(monkeypatch) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    monkeypatch.setattr(llm_secrets, "_keyring_module", lambda: None)
+    monkeypatch.setattr("app.settings.model_settings.get_api_key", llm_secrets.get_api_key)
+    monkeypatch.setattr("app.settings.model_settings.masked_api_key", llm_secrets.masked_api_key)
+    monkeypatch.setattr("app.settings.model_settings.secret_storage_backend", llm_secrets.secret_storage_backend)
+    monkeypatch.setattr("app.settings.model_settings.set_api_key", llm_secrets.set_api_key)
+
+    updated = update_default_model_settings(ModelSettingsUpdate(
+        provider="deepseek",
+        base_url="https://api.deepseek.com",
+        model="deepseek-v4-flash",
+        embedding_model="local-hash-v1",
+        api_key="sk-local-only-1234",
+        allow_remote_resume=True,
+    ))
+
+    assert updated["api_key_configured"] is True
+    assert updated["api_key_masked"] == "••••1234"
+    assert updated["secret_storage"] == "protected_local_file"
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT * FROM model_settings WHERE id='default'").fetchone()
+        assert "api_key" not in row.keys()
+        assert "sk-local-only-1234" not in "|".join(str(value) for value in row)
+    finally:
+        conn.close()
+
+
+def test_unified_model_client_handles_openai_and_anthropic_formats(monkeypatch) -> None:
+    requests: list[tuple[str, dict, dict]] = []
+
+    def fake_post(url, payload, headers, timeout):
+        requests.append((url, payload, headers))
+        if "anthropic" in url:
+            return {"content": [{"type": "text", "text": "OK"}]}
+        return {"choices": [{"message": {"content": "OK"}}]}
+
+    monkeypatch.setattr(llm_client, "_post", fake_post)
+    deepseek_reply = llm_client.chat_completion(
+        ModelConnection("deepseek", "https://api.deepseek.com", "deepseek-v4-flash", "secret"),
+        [{"role": "user", "content": "test"}],
+    )
+    anthropic_reply = llm_client.chat_completion(
+        ModelConnection("anthropic", "https://api.anthropic.com", "claude-sonnet-4-5", "secret"),
+        [{"role": "system", "content": "system"}, {"role": "user", "content": "test"}],
+    )
+
+    assert deepseek_reply == "OK"
+    assert anthropic_reply == "OK"
+    assert requests[0][0] == "https://api.deepseek.com/chat/completions"
+    assert requests[0][2]["Authorization"] == "Bearer secret"
+    assert requests[1][0] == "https://api.anthropic.com/v1/messages"
+    assert requests[1][2]["x-api-key"] == "secret"

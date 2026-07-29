@@ -38,6 +38,8 @@ class RawFetchResult:
     source_type: str
     item_type: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    raw_content: str | None = None
+    raw_content_type: str | None = None
 
 
 class SourceConnector(ABC):
@@ -67,4 +69,3 @@ class ConnectorRegistry:
 
     def list(self) -> list[SourceConnector]:
         return list(self._connectors.values())
-

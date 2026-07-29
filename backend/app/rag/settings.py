@@ -16,6 +16,7 @@ from app.rag.embeddings import (
 )
 from app.schemas.rag import RagIndexStatusResponse, RagSettingsResponse, RagSettingsUpdate, RagStatusResponse
 from app.schemas.model_settings import ModelSettingsUpdate
+from app.llm.secrets import get_api_key
 from app.settings.model_settings import DEFAULT_SETTINGS_ID, ensure_default_model_settings
 
 
@@ -240,8 +241,18 @@ def embedding_config_from_settings(settings, conn=None) -> EmbeddingRequestConfi
 
     model_settings = model_settings_from_connection(conn) if conn is not None else ensure_default_model_settings()
     model = settings["embedding_model"] or model_settings["embedding_model"]
-    base_url = os.environ.get("LOCAL_JOB_AGENT_EMBEDDING_BASE_URL") or model_settings["base_url"]
-    api_key = os.environ.get("LOCAL_JOB_AGENT_EMBEDDING_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if provider == "ollama":
+        default_base_url = model_settings["base_url"] if model_settings["provider"] == "ollama" else "http://127.0.0.1:11434"
+    elif provider == "lmstudio":
+        default_base_url = model_settings["base_url"] if model_settings["provider"] == "lmstudio" else "http://127.0.0.1:1234/v1"
+    else:
+        default_base_url = model_settings["base_url"]
+    base_url = os.environ.get("LOCAL_JOB_AGENT_EMBEDDING_BASE_URL") or default_base_url
+    api_key = (
+        os.environ.get("LOCAL_JOB_AGENT_EMBEDDING_API_KEY")
+        or get_api_key(model_settings["provider"])
+        or os.environ.get("OPENAI_API_KEY")
+    )
     if not is_local_base_url(base_url) and not model_settings["allow_remote_evidence"]:
         raise EmbeddingProviderError("remote embedding endpoint is blocked until allow_remote_evidence is enabled")
     return EmbeddingRequestConfig(

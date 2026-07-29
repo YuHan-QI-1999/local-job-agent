@@ -7,8 +7,13 @@ from app.db.session import get_connection
 from app.evidence.service import get_evidence_item, utc_now
 from app.interview.service import list_interview_reports
 from app.jobs.service import get_job
+from app.llm.client import ModelConnection, ModelConnectionError, chat_completion
+from app.llm.providers import get_provider_preset
+from app.llm.secrets import get_api_key
 from app.matching.service import analyze_match
+from app.resumes.service import get_resume
 from app.schemas.preparation import PreparationCitation, PreparationReportResponse
+from app.settings.model_settings import ensure_default_model_settings
 from app.storage.hash import short_hash
 
 
@@ -45,6 +50,9 @@ def create_preparation_report(resume_id: str, job_post_id: str, interview_scope:
     focus_topics = derive_focus_topics(job.skills, topic_counter)
     risk_items = derive_risks(match_report.skill_gaps, match_report.evidence_gaps, focus_topics, questions)
     action_items = derive_actions(focus_topics, match_report.recommendations, questions)
+    focus_topics, risk_items, action_items, ai_scope = maybe_enhance_preparation(
+        resume_id, job, match_report, focus_topics, risk_items, action_items, questions
+    )
     confidence = round(sum(confidence_parts) / len(confidence_parts), 3) if confidence_parts else 0.5
 
     now = utc_now()
@@ -72,6 +80,7 @@ def create_preparation_report(resume_id: str, job_post_id: str, interview_scope:
                         "interview_scope": interview_scope,
                         "company_scope": company_scope,
                         "role_scope": title_scope,
+                        **ai_scope,
                     },
                     ensure_ascii=False,
                 ),
@@ -153,6 +162,81 @@ def derive_actions(focus_topics: list[str], match_recommendations: list[str], qu
         actions.append("基于导入的原始问题做一轮模拟回答，优先覆盖出现频率高且与岗位技能相关的问题。")
     actions.extend(match_recommendations[:3])
     return actions[:12]
+
+
+def maybe_enhance_preparation(resume_id, job, match_report, focus_topics, risk_items, action_items, questions):
+    settings = ensure_default_model_settings()
+    preset = get_provider_preset(settings["provider"])
+    is_local = preset.region == "local"
+    if not is_local and not (settings["allow_remote_resume"] and settings["allow_remote_evidence"]):
+        return focus_topics, risk_items, action_items, {"ai_enhanced": False, "ai_reason": "data_permission_not_granted"}
+    api_key = get_api_key(settings["provider"])
+    if preset.requires_api_key and not api_key:
+        return focus_topics, risk_items, action_items, {"ai_enhanced": False, "ai_reason": "api_key_not_configured"}
+
+    resume = get_resume(resume_id)
+    payload = {
+        "job": {
+            "title": job.title,
+            "company": job.company_name_raw,
+            "skills": job.skills,
+            "duties": job.duties,
+            "requirements": job.requirements,
+        },
+        "resume_text": resume.raw_text[:12000],
+        "confirmed_resume_facts": [
+            {"type": fact.fact_type, "value": fact.value}
+            for fact in resume.facts if fact.status == "confirmed"
+        ],
+        "hard_gaps": match_report.hard_gaps,
+        "skill_gaps": match_report.skill_gaps,
+        "evidence_gaps": match_report.evidence_gaps,
+        "known_interview_questions": questions[:12],
+        "baseline_focus_topics": focus_topics,
+    }
+    prompt = (
+        "你是求职准备助手。只依据下面 JSON 中的事实生成建议，不得补充候选人未确认的经历、技能或成绩。"
+        "输出一个 JSON 对象，键为 focus_topics、risk_items、action_items；每个值都是简短中文字符串数组。"
+        "focus_topics 最多 8 项，risk_items 最多 8 项，action_items 最多 10 项。\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+    try:
+        reply = chat_completion(
+            ModelConnection(
+                provider=settings["provider"], base_url=settings["base_url"],
+                model=settings["model"], api_key=api_key,
+            ),
+            [
+                {"role": "system", "content": "输出严格 JSON。不要使用 Markdown 代码块。"},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=1200,
+        )
+        enhanced = parse_preparation_json(reply)
+    except (ModelConnectionError, ValueError, json.JSONDecodeError):
+        return focus_topics, risk_items, action_items, {"ai_enhanced": False, "ai_reason": "model_request_failed"}
+    return (
+        enhanced.get("focus_topics") or focus_topics,
+        enhanced.get("risk_items") or risk_items,
+        enhanced.get("action_items") or action_items,
+        {"ai_enhanced": True, "ai_provider": settings["provider"], "ai_model": settings["model"]},
+    )
+
+
+def parse_preparation_json(value: str) -> dict[str, list[str]]:
+    cleaned = value.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    payload = json.loads(cleaned)
+    if not isinstance(payload, dict):
+        raise ValueError("model response must be an object")
+    result: dict[str, list[str]] = {}
+    limits = {"focus_topics": 8, "risk_items": 8, "action_items": 10}
+    for key, limit in limits.items():
+        values = payload.get(key)
+        if isinstance(values, list):
+            result[key] = [str(item).strip() for item in values if str(item).strip()][:limit]
+    return result
 
 
 def list_preparation_reports(limit: int = 50) -> list[PreparationReportResponse]:

@@ -6,6 +6,7 @@ import urllib.request
 from app.connectors.base import RawFetchResult, SearchQuery, SearchResult, SourceRef
 from app.connectors.company_career import extract_links, looks_like_job_link, normalize_keywords, same_origin
 from app.connectors.url import UrlConnector
+from app.connectors.http_safety import read_bounded, validate_public_http_url
 
 
 class JobBoardConnector(UrlConnector):
@@ -56,16 +57,20 @@ class JobBoardSearchConnector(JobBoardConnector):
             source_type=self.source_type,
             item_type=str(ref.metadata.get("item_type", "job_post")),
             metadata={**result.metadata, "connector": self.name},
+            raw_content=result.raw_content,
+            raw_content_type=result.raw_content_type,
         )
 
     def fetch_html(self, url: str) -> str:
+        validate_public_http_url(url)
         request = urllib.request.Request(
             url,
             headers={"User-Agent": "LocalJobAgent/0.1 (+user-provided public job listing discovery)"},
         )
         with urllib.request.urlopen(request, timeout=20) as response:
+            validate_public_http_url(response.geturl() if hasattr(response, "geturl") else url)
             content_type = response.headers.get("content-type", "")
-            raw = response.read()
+            raw = read_bounded(response)
         encoding = "utf-8"
         match = re.search(r"charset=([\w.-]+)", content_type, re.IGNORECASE)
         if match:

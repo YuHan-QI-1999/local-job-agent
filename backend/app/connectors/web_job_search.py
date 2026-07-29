@@ -7,6 +7,7 @@ import urllib.request
 
 from app.connectors.base import RawFetchResult, SearchQuery, SearchResult, SourceConnector, SourceRef
 from app.connectors.url import UrlConnector
+from app.connectors.http_safety import read_bounded
 
 
 DEFAULT_SEARCH_BASE_URL = "http://127.0.0.1:8080"
@@ -36,6 +37,8 @@ class WebJobSearchConnector(SourceConnector):
             source_type=self.source_type,
             item_type=str(ref.metadata.get("item_type", "job_post")),
             metadata={**result.metadata, "connector": self.name},
+            raw_content=result.raw_content,
+            raw_content_type=result.raw_content_type,
         )
 
     def request_search(self, base_url: str, query: str, language: str, time_range: str) -> dict:
@@ -52,13 +55,13 @@ class WebJobSearchConnector(SourceConnector):
             headers={"User-Agent": "LocalJobAgent/0.1 (+user-configured web job search)"},
         )
         with urllib.request.urlopen(request, timeout=30) as response:
-            return json.loads(response.read().decode("utf-8"))
+            return json.loads(read_bounded(response).decode("utf-8"))
 
 
 def build_search_text(query: SearchQuery) -> str:
     filters = query.filters
     parts = [query.keyword.strip()]
-    for key in ("role", "city", "company", "candidate_type", "job_type"):
+    for key in ("role", "city", "company", "candidate_type", "job_type", "salary", "experience", "education"):
         value = str(filters.get(key) or "").strip()
         if value:
             parts.append(value)
@@ -72,6 +75,10 @@ def build_search_text(query: SearchQuery) -> str:
         excluded_value = str(excluded).strip()
         if excluded_value:
             parts.append(f"-{excluded_value}")
+    for key in ("industries", "company_sizes", "work_modes"):
+        for value in filters.get(key, []) or []:
+            if str(value).strip():
+                parts.append(str(value).strip())
     return " ".join(part for part in parts if part)
 
 

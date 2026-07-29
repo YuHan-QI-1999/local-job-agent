@@ -41,6 +41,28 @@ SKILL_KEYWORDS = [
 ]
 
 
+# Common mainland employers whose public-facing brand names do not necessarily
+# end in “公司/集团”. Keep this deliberately small and exact: it improves
+# deterministic local parsing without turning company detection into fuzzy NER.
+KNOWN_COMPANIES = [
+    "字节跳动",
+    "阿里巴巴",
+    "蚂蚁集团",
+    "哔哩哔哩",
+    "小红书",
+    "拼多多",
+    "腾讯",
+    "美团",
+    "百度",
+    "京东",
+    "华为",
+    "小米",
+    "快手",
+    "网易",
+    "滴滴",
+]
+
+
 @dataclass
 class ParsedJob:
     title: str
@@ -97,6 +119,29 @@ def first_match(text: str, patterns: list[str]) -> str | None:
     return None
 
 
+def extract_company_name(text: str) -> str | None:
+    for company in KNOWN_COMPANIES:
+        if company in text:
+            return company
+
+    labelled = re.search(r"(?:公司|企业|雇主)[:：]\s*([^\n|｜]{2,48})", text, re.IGNORECASE)
+    if labelled:
+        return labelled.group(1).strip(" -—·")
+
+    english_match = re.search(
+        r"\b([A-Z][A-Za-z0-9&.\- ]{1,48}(?:Inc|Corp|Company|Ltd|Limited|Group|Tech|Technology))\b",
+        text,
+    )
+    if english_match:
+        return english_match.group(1).strip()
+
+    chinese_match = re.search(
+        r"([\u4e00-\u9fa5A-Za-z0-9]+(?:科技|集团|公司|有限|网络|信息|数据)[\u4e00-\u9fa5A-Za-z0-9]*)",
+        text,
+    )
+    return chinese_match.group(1) if chinese_match else None
+
+
 def parse_job_text(text: str, fallback_title: str = "Untitled Job") -> ParsedJob:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     title = fallback_title
@@ -128,13 +173,7 @@ def parse_job_text(text: str, fallback_title: str = "Untitled Job") -> ParsedJob
     requirements = extract_section(text, ["任职要求", "岗位要求", "职位要求", "任职资格"], all_headings)
     nice_to_have = extract_section(text, ["加分项", "优先条件", "优先考虑"], all_headings)
 
-    company = None
-    english_company_match = re.search(r"\b([A-Z][A-Za-z0-9&.\- ]{1,48}(?:Inc|Corp|Company|Ltd|Limited|Group|Tech|Technology))\b", text)
-    if english_company_match:
-        company = english_company_match.group(1).strip()
-    company_match = re.search(r"([\u4e00-\u9fa5A-Za-z0-9]+(?:科技|集团|公司|有限|网络|信息|数据)[\u4e00-\u9fa5A-Za-z0-9]*)", text)
-    if company_match and not company:
-        company = company_match.group(1)
+    company = extract_company_name(text)
 
     return ParsedJob(
         title=title,

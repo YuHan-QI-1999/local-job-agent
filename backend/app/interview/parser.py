@@ -35,12 +35,14 @@ class ParsedInterview:
     topics: list[str] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
     confidence_score: float = 0.5
+    question_records: list[dict[str, str | None]] = field(default_factory=list)
 
 
 def parse_interview_text(text: str, title: str = "") -> ParsedInterview:
     stages = extract_stages(text)
     topics = extract_topics(text)
-    questions = extract_questions(text)
+    question_records = extract_question_records(text)
+    questions = [str(item["raw_question"]) for item in question_records]
     company = extract_company(text, title)
     role = extract_role(text, title)
     confidence = compute_confidence(stages, topics, questions)
@@ -51,6 +53,7 @@ def parse_interview_text(text: str, title: str = "") -> ParsedInterview:
         topics=topics,
         questions=questions,
         confidence_score=confidence,
+        question_records=question_records,
     )
 
 
@@ -75,15 +78,59 @@ def extract_topics(text: str) -> list[str]:
 
 
 def extract_questions(text: str) -> list[str]:
-    questions = []
+    return [str(item["raw_question"]) for item in extract_question_records(text)]
+
+
+def extract_question_records(text: str) -> list[dict[str, str | None]]:
+    questions: list[dict[str, str | None]] = []
+    current_stage: str | None = None
     for raw_line in text.splitlines():
         line = raw_line.strip(" -•\t")
         if not line:
             continue
+        for stage, patterns in STAGE_PATTERNS.items():
+            if any(pattern.lower() in line.lower() for pattern in patterns) and len(line) <= 40:
+                current_stage = stage
+                break
         looks_like_question = "?" in line or "？" in line or re.match(r"^(Q|q|问题|问)[:：]", line)
-        if looks_like_question and len(line) <= 180:
-            questions.append(line)
-    return dedupe_keep_order(questions)[:30]
+        numbered_prompt = re.match(r"^(?:\d+[.、)]|[（(]\d+[）)])\s*", line) and any(
+            token in line for token in ["介绍", "解释", "区别", "为什么", "如何", "怎么", "说说", "讲讲"]
+        )
+        if (looks_like_question or numbered_prompt) and 4 <= len(line) <= 240:
+            normalized = normalize_question(line)
+            if not normalized or any(item["normalized_question"] == normalized for item in questions):
+                continue
+            topic_values = extract_topics(line)
+            questions.append({
+                "raw_question": line,
+                "normalized_question": normalized,
+                "stage": current_stage,
+                "topic": topic_values[0] if topic_values else "其他",
+                "question_type": classify_question(line),
+            })
+    return questions[:50]
+
+
+def normalize_question(value: str) -> str:
+    value = re.sub(r"^(?:Q|q|问题|问)[:：]\s*", "", value.strip())
+    value = re.sub(r"^(?:\d+[.、)]|[（(]\d+[）)])\s*", "", value)
+    value = re.sub(r"[?？。！!，,；;：:\s]+", "", value.lower())
+    for prefix in ["请问", "请你", "能否", "简单", "详细"]:
+        if value.startswith(prefix):
+            value = value[len(prefix):]
+    return value[:180]
+
+
+def classify_question(value: str) -> str:
+    if any(token in value for token in ["项目", "负责", "难点", "贡献", "复盘"]):
+        return "project"
+    if any(token in value for token in ["设计", "架构", "高并发", "限流", "降级", "扩展"]):
+        return "system_design"
+    if any(token in value for token in ["为什么离职", "职业规划", "优缺点", "冲突", "压力"]):
+        return "behavioral"
+    if any(token in value for token in ["手撕", "编程", "算法", "代码"]):
+        return "coding"
+    return "knowledge"
 
 
 def extract_company(text: str, title: str) -> str | None:

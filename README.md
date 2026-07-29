@@ -159,7 +159,81 @@ local-job-agent-worker --once
 - 不自动注册、登录或批量投递。
 - 每条导入内容都保存本地来源、原文和快照，方便回溯。
 
+## Job Search Agent 怎么用
+
+前端的 `Job Search Agent` 面板提供目标驱动的找岗流程：
+
+1. 保存求职目标：岗位、城市、薪资、经验、学历、招聘类型、行业、公司规模、工作方式和排除关键词。
+2. 维护目标公司：公司名、官网 URL、可选 Career URL 和关注关键词。
+3. 配置本地或用户自有的 SearXNG-compatible 搜索 endpoint（默认 `http://127.0.0.1:8080`）。
+4. 生成搜索计划，查看 connector、步骤数和最大访问页数后再执行。
+5. 系统通过公开搜索发现官方岗位或 Career 入口，并对公司招聘站做同源、限深、限页、低频采集。
+
+自动发现的岗位和手动导入岗位使用同一条证据链：原始 HTML、本地文本、snapshot、source URL、content hash 和采集时间。
+
+BOSS、猎聘和智联提供条件表单、搜索 URL、当前页采集三种浏览器任务模式，由本地扩展在用户已登录的标签页中执行。需要确认条件、登录、验证码或风控处理时，步骤会停在 `waiting_user`，不会绕过平台限制。
+
+## 目标岗位工作流
+
+在“找岗位”中把感兴趣的岗位加入“目标岗位”后，每个岗位都有一份独立作战档案：
+
+1. 选择针对该岗位使用的简历，生成可追溯的匹配、硬条件缺口和面试风险分析。
+2. 以“公司 + 岗位及别名 + 面经/笔试/面试阶段”生成数量受限的牛客检索词。
+3. 由本地浏览器扩展在用户已登录的牛客页面完成搜索、有限翻页和可见详情采集；登录、验证码和搜索确认始终交还用户。
+4. 把采集到的面经按同公司同岗位、相邻岗位、同公司或同岗位分级关联，抽取流程、主题和问题样本，并保留原文链接。
+5. 将 JD 缺口、简历证据和面经高频问题合并为该岗位的准备计划，再衔接投递材料与进度。
+
+目标岗位只是“重点关注”，不会自动创建投递记录，也不会替用户发送消息或投递。
+
+## 已登录浏览器采集
+
+项目包含一个无需构建的 Manifest V3 扩展，目录为 `browser-extension/`。它可以在用户已经登录的 Chrome/Edge 标签页中执行当前页采集、搜索 URL 有限翻页，以及条件表单关键词预填。
+
+安装步骤：
+
+1. 启动后端和前端。
+2. Chrome 打开 `chrome://extensions`；Edge 打开 `edge://extensions`。
+3. 开启“开发者模式”，选择“加载已解压的扩展”，目录选项目的 `browser-extension` 文件夹。
+4. 在前端 `Job Search Agent -> 已登录浏览器桥接` 中生成配对 Token。
+5. 打开扩展弹窗，粘贴本地 API 地址和 Token，点击“保存并验证”。
+6. 打开并登录 BOSS、猎聘或智联，在前端执行带平台步骤的 Search Plan，或创建“当前页采集任务”；面经搜集则打开并登录牛客。
+7. 保持对应平台标签页为当前标签，在扩展中点击“执行下一个任务”。
+
+运行边界：
+
+- 扩展不读取、导出或上传 Cookie、密码和浏览器凭据。
+- 条件表单模式只预填关键词并暂停，城市、薪资和经验条件由用户检查后再恢复。
+- 登录、验证码、安全验证和风险控制出现时任务进入 `waiting_user`。
+- 默认只执行有限翻页和有限条目采集；计划可以在安全上限内调整。
+- 扩展不会投递、上传简历、发送消息或点击提交按钮。
+- 采集结果保存原始 HTML、正文、可见页面截图、来源 URL 和 content hash。
+
+扩展单独说明见 [`browser-extension/README.md`](browser-extension/README.md)。平台页面结构变化时，任务会以 `layout_changed` 暂停，避免在未知页面上盲目点击。
+
 ## 可接哪些外部服务
+
+### AI 服务（用户自带 API Key）
+
+项目不提供中转服务器，也不会把 API Key 上传给项目作者。用户在前端“设置 -> AI 服务”中选择厂商并填写自己的 Key，本机后端直接请求对应厂商。
+
+内置预设包括：
+
+- 中国大陆：DeepSeek、阿里云百炼/通义千问、智谱 GLM、Moonshot/Kimi、火山方舟/豆包、百度千帆、腾讯混元、MiniMax、硅基流动。
+- 海外：OpenAI、Anthropic Claude、Google Gemini、OpenRouter。
+- 本地/自定义：Ollama、LM Studio、自定义 OpenAI 兼容服务。
+
+大多数厂商共用 OpenAI Chat Completions 兼容层；Anthropic 使用单独的 Messages API 适配。模型名称和服务地址都可以在高级设置中修改，因此厂商更新模型时通常不需要修改项目代码。
+
+密钥保存策略：
+
+- 优先保存到操作系统钥匙串（macOS Keychain、Windows Credential Locker 或 Linux Secret Service，由 Python `keyring` 提供）。
+- 系统钥匙串不可用时，退回到 `data/.secrets.json`，文件权限限制为仅当前系统用户可读写，并且已加入 `.gitignore`。
+- SQLite 只保存厂商、服务地址、模型名和数据授权，不保存 API Key。
+- 查询设置的接口只返回“是否配置”和末四位掩码，不返回密钥明文。
+
+不配置 Key 仍可使用岗位采集、本地资料库、关键词检索和规则匹配。配置 Key 并授权简历与岗位资料后，“面试准备”会使用所选模型增强准备重点、风险和行动建议；模型请求失败时自动保留基础规则结果。
+
+隐私边界：API Key 保存在本机，但使用云端模型时，被用户明确授权的内容会直接发送给所选模型厂商。连接测试只发送固定文本“只回复 OK”，不包含求职资料。
 
 ### Ollama embedding
 
@@ -196,7 +270,7 @@ embedding_model: nomic-embed-text
 http://127.0.0.1:1234
 ```
 
-3. 在模型设置中选择 LM Studio 或 OpenAI-compatible 形式，并配置 embedding model。
+3. 在 AI 服务的高级设置中选择 LM Studio，并配置 embedding model。
 
 ### OpenAI-compatible embedding endpoint
 
@@ -265,10 +339,11 @@ cd "E:\my project\job"
 backend\.venv\Scripts\python.exe -m compileall backend\app backend\tests
 ```
 
-当前环境如果没有 pytest，可以直接运行测试函数：
+后端完整测试：
 
 ```powershell
-backend\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'backend'); import backend.tests.test_mvp_flow as t; ran=[name for name, fn in t.__dict__.items() if name.startswith('test_') and callable(fn) and not fn()]; print(f'direct tests passed: {len(ran)}')"
+cd backend
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 前端构建：

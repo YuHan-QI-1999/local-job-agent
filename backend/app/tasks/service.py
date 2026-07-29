@@ -25,6 +25,10 @@ from app.schemas.tasks import (
     UrlBatchTaskRequest,
 )
 from app.storage.hash import short_hash
+from app.tasks.repository import SearchTaskRepository
+
+
+task_repository = SearchTaskRepository()
 
 
 def create_url_batch_task(payload: UrlBatchTaskRequest, auto_run: bool = True) -> SearchTaskResponse:
@@ -316,12 +320,13 @@ def find_recoverable_tasks(limit: int = 20) -> list[TaskRecoveryItemResponse]:
             FROM search_tasks t
             JOIN search_task_items i ON i.task_id = t.id
             WHERE t.status IN ('pending', 'running', 'failed', 'partial_failed')
+              AND (t.lease_owner IS NULL OR t.lease_expires_at IS NULL OR t.lease_expires_at < ?)
               AND i.status != 'completed'
             GROUP BY t.id
             ORDER BY t.created_at ASC
             LIMIT ?
             """,
-            (limit,),
+            (utc_now(), limit),
         ).fetchall()
         return [
             TaskRecoveryItemResponse(
@@ -373,6 +378,9 @@ def run_import_task(
     item_type: str | None = None,
     only_unfinished: bool = False,
 ) -> None:
+    lease_owner = f"runner_{uuid.uuid4().hex[:16]}"
+    if not task_repository.claim(task_id, lease_owner):
+        return
     started_at = utc_now()
     conn = get_connection()
     try:
@@ -391,6 +399,9 @@ def run_import_task(
     target_items = [item for item in task.items if item.status != "completed"] if only_unfinished else task.items
 
     for item in target_items:
+        if not task_repository.heartbeat(task_id, lease_owner):
+            errors.append("task lease was lost; stopped before processing remaining items")
+            break
         try:
             result = asyncio.run(
                 connector.fetch(
@@ -437,46 +448,22 @@ def run_import_task(
         conn.commit()
     finally:
         conn.close()
+        task_repository.release(task_id, lease_owner)
 
 
 def update_task_item(item_id: str, status: str, evidence_id: str | None, job_id: str | None, error: str | None) -> None:
-    now = utc_now()
-    conn = get_connection()
-    try:
-        conn.execute(
-            """
-            UPDATE search_task_items
-            SET status = ?, evidence_item_id = ?, job_post_id = ?, error = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (status, evidence_id, job_id, error, now, item_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    task_repository.update_item(item_id, status, evidence_id, job_id, error, utc_now())
 
 
 def list_tasks(limit: int = 50) -> list[SearchTaskResponse]:
-    conn = get_connection()
-    try:
-        rows = conn.execute(
-            "SELECT * FROM search_tasks ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [row_to_task(row, include_items=False) for row in rows]
-    finally:
-        conn.close()
+    return [row_to_task(row, include_items=False) for row in task_repository.list_task_rows(limit)]
 
 
 def get_task(task_id: str) -> SearchTaskResponse:
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT * FROM search_tasks WHERE id = ?", (task_id,)).fetchone()
-        if row is None:
-            raise KeyError(task_id)
-        return row_to_task(row, include_items=True)
-    finally:
-        conn.close()
+    row = task_repository.get_task_row(task_id)
+    if row is None:
+        raise KeyError(task_id)
+    return row_to_task(row, include_items=True)
 
 
 def row_to_task(row, include_items: bool) -> SearchTaskResponse:
@@ -499,26 +486,19 @@ def row_to_task(row, include_items: bool) -> SearchTaskResponse:
 
 
 def list_task_items(task_id: str) -> list[SearchTaskItemResponse]:
-    conn = get_connection()
-    try:
-        rows = conn.execute(
-            "SELECT * FROM search_task_items WHERE task_id = ? ORDER BY created_at ASC",
-            (task_id,),
-        ).fetchall()
-        return [
-            SearchTaskItemResponse(
-                id=row["id"],
-                task_id=row["task_id"],
-                source_url=row["source_url"],
-                title=row["title"],
-                status=row["status"],
-                evidence_item_id=row["evidence_item_id"],
-                job_post_id=row["job_post_id"],
-                error=row["error"],
-                created_at=row["created_at"],
-                updated_at=row["updated_at"],
-            )
-            for row in rows
-        ]
-    finally:
-        conn.close()
+    rows = task_repository.list_item_rows(task_id)
+    return [
+        SearchTaskItemResponse(
+            id=row["id"],
+            task_id=row["task_id"],
+            source_url=row["source_url"],
+            title=row["title"],
+            status=row["status"],
+            evidence_item_id=row["evidence_item_id"],
+            job_post_id=row["job_post_id"],
+            error=row["error"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+        for row in rows
+    ]

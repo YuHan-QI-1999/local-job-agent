@@ -1,0 +1,135 @@
+import React from "react";
+
+type Resume = { id: string; name: string };
+type TargetJob = {
+  id: string;
+  job_post_id: string;
+  resume_id?: string | null;
+  status: string;
+  priority: number;
+  notes?: string | null;
+  job: { title: string; company_name_raw?: string | null; city?: string | null; salary_text?: string | null; skills?: string[]; source_url?: string | null };
+  resume?: { id: string; name: string } | null;
+  match_score?: number | null;
+  interview_count: number;
+  preparation_count: number;
+  application_status?: string | null;
+};
+
+type Workspace = {
+  target_job: TargetJob;
+  latest_match?: {
+    total_score: number;
+    hard_gaps: string[];
+    skill_gaps: string[];
+    evidence_gaps: string[];
+    matched_evidence: string[];
+    interview_risks: string[];
+    recommendations: string[];
+  } | null;
+  interview_intelligence: {
+    evidence_count: number;
+    sources: Record<string, number>;
+    stages: [string, number][];
+    topics: [string, number][];
+    questions: { normalized_question: string; raw_question: string; topic?: string | null; stage?: string | null; sample_count: number }[];
+    items: { evidence_item_id: string; title: string; source_url?: string | null; published_at?: string | null; relevance_tier: string; relevance_score: number; match_reasons: string[] }[];
+    latest_search_run?: { status: string; queries: { query: string; status: string; found_count: number }[]; browser_task_ids: string[] } | null;
+  };
+  latest_preparation?: { confidence_score: number; focus_topics: string[]; risk_items: string[]; action_items: string[]; citations: { title: string; source_url?: string | null }[] } | null;
+  application?: { status?: string } | null;
+  next_action: { kind: string; title: string; view: string };
+};
+
+type Props = {
+  targets: TargetJob[];
+  resumes: Resume[];
+  activeId: string;
+  workspace: Workspace | null;
+  tab: string;
+  busy: string;
+  onSelect: (id: string) => void;
+  onTab: (tab: string) => void;
+  onResume: (resumeId: string) => void;
+  onStatus: (status: string) => void;
+  onAnalyze: () => void;
+  onSearchInterviews: () => void;
+  onRefreshEvidence: () => void;
+  onPrepare: () => void;
+  onNavigateSearch: () => void;
+  onNavigateProgress: () => void;
+};
+
+const statusCopy: Record<string, string> = {
+  considering: "正在考虑", preparing: "准备中", ready: "可以投递", applied: "已投递",
+  interviewing: "面试中", offer: "已获 Offer", rejected: "已结束", archived: "已归档",
+};
+const tierCopy: Record<string, string> = {
+  exact: "同公司同岗位", close_role: "同公司相邻岗位", company: "同公司参考", role: "同岗位参考", general: "通用参考",
+};
+const tabs = [["overview", "总览"], ["match", "匹配分析"], ["interview", "面试情报"], ["preparation", "准备计划"], ["progress", "材料与进度"]];
+
+export function TargetJobsPage(props: Props) {
+  if (!props.targets.length) {
+    return <section className="target-empty page-enter"><span className="eyebrow">目标岗位</span><h1>先选一个真正想争取的岗位</h1><p>加入目标后，简历匹配、面经搜集、准备计划和投递进度都会围绕它展开。</p><button onClick={props.onNavigateSearch}>去岗位档案选择</button></section>;
+  }
+  const target = props.workspace?.target_job || props.targets.find((item) => item.id === props.activeId) || props.targets[0];
+  const intel = props.workspace?.interview_intelligence;
+  const match = props.workspace?.latest_match;
+  const prep = props.workspace?.latest_preparation;
+  return <div className="target-workspace page-enter">
+    <aside className="target-rail" aria-label="目标岗位列表">
+      <div className="target-rail-heading"><span>目标岗位</span><strong>{props.targets.length}</strong></div>
+      {props.targets.map((item) => <button key={item.id} className={item.id === target.id ? "active" : ""} onClick={() => props.onSelect(item.id)}>
+        <span>{item.job.company_name_raw || "公司待确认"}</span><strong>{item.job.title}</strong><small>{statusCopy[item.status] || item.status} · {item.match_score == null ? "待匹配" : `${item.match_score} 分`}</small>
+      </button>)}
+    </aside>
+
+    <section className="dossier">
+      <header className="dossier-header">
+        <div><span className="eyebrow">{target.job.company_name_raw || "目标公司"}</span><h1>{target.job.title}</h1><p>{[target.job.city, target.job.salary_text, statusCopy[target.status]].filter(Boolean).join(" · ")}</p></div>
+        <div className="dossier-controls">
+          <label>使用简历<select value={target.resume_id || ""} onChange={(event: any) => props.onResume(event.target.value)}><option value="">选择简历</option>{props.resumes.map((resume) => <option value={resume.id} key={resume.id}>{resume.name}</option>)}</select></label>
+          <label>岗位状态<select value={target.status} onChange={(event: any) => props.onStatus(event.target.value)}>{Object.entries(statusCopy).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
+          {target.job.source_url && <a className="source-pill" href={target.job.source_url} target="_blank" rel="noreferrer">查看原岗位 ↗</a>}
+        </div>
+      </header>
+
+      <nav className="dossier-tabs" aria-label="岗位档案内容">{tabs.map(([id, label]) => <button key={id} className={props.tab === id ? "active" : ""} onClick={() => props.onTab(id)}>{label}</button>)}</nav>
+
+      {!props.workspace ? <div className="dossier-loading">正在整理岗位档案……</div> : <>
+        {props.tab === "overview" && <div className="dossier-overview">
+          <div className="next-action"><span className="eyebrow">下一步</span><h2>{props.workspace.next_action.title}</h2><button onClick={() => props.onTab(props.workspace!.next_action.view)}>现在处理 →</button></div>
+          <div className="dossier-spine" aria-label="岗位推进状态">
+            <StatusNode done title="岗位已归档" note={target.job.company_name_raw || "公司待确认"} />
+            <StatusNode done={Boolean(target.resume_id)} title="已选择简历" note={target.resume?.name || "等待选择"} />
+            <StatusNode done={Boolean(match)} title="匹配分析" note={match ? `${match.total_score} 分` : "尚未分析"} />
+            <StatusNode done={Boolean(intel?.evidence_count)} title="面试情报" note={intel?.evidence_count ? `${intel.evidence_count} 条证据` : "等待搜集"} />
+            <StatusNode done={Boolean(prep)} title="准备计划" note={prep ? `${prep.action_items.length} 项行动` : "尚未生成"} />
+            <StatusNode done={Boolean(target.application_status)} title="投递与面试" note={target.application_status || "尚未投递"} />
+          </div>
+          <div className="overview-cards"><SummaryCard label="匹配度" value={match ? `${match.total_score}` : "—"} note={match ? "基于当前简历" : "等待分析"} /><SummaryCard label="面经证据" value={String(intel?.evidence_count || 0)} note={Object.entries(intel?.sources || {}).map(([key, value]) => `${key} ${value}`).join(" · ") || "尚未搜集"} /><SummaryCard label="准备事项" value={String(prep?.action_items.length || 0)} note={prep ? "按岗位风险排序" : "等待生成"} /></div>
+        </div>}
+
+        {props.tab === "match" && <div className="dossier-section"><SectionLead eyebrow="简历 × JD" title="这份简历为什么适合，哪里可能被追问" action="重新分析" busy={props.busy === "match"} disabled={!target.resume_id} onAction={props.onAnalyze} />{match ? <div className="report-grid"><Report title="匹配证据" items={match.matched_evidence} /><Report title="硬条件缺口" items={match.hard_gaps} /><Report title="技能缺口" items={match.skill_gaps} /><Report title="证据不足" items={match.evidence_gaps} /><Report title="面试风险" items={match.interview_risks} /><Report title="建议动作" items={match.recommendations} /></div> : <Empty title="还没有匹配分析" body="选择简历后，系统会把真实匹配、能力缺口和可能追问分开说明。" />}</div>}
+
+        {props.tab === "interview" && <div className="dossier-section"><SectionLead eyebrow="跨平台证据" title="这家公司这个岗位，可能怎么考" action="搜集牛客面经" busy={props.busy === "interview"} onAction={props.onSearchInterviews} secondary="关联已有资料" onSecondary={props.onRefreshEvidence} />
+          {intel?.latest_search_run && <div className="search-run"><strong>最近搜集任务 · {intel.latest_search_run.status}</strong><p>{intel.latest_search_run.queries.map((item) => `${item.query}（${item.status}）`).join("　")}</p>{intel.latest_search_run.browser_task_ids.length > 0 && <small>已创建 {intel.latest_search_run.browser_task_ids.length} 个本地浏览器任务，请打开牛客并在扩展中执行。</small>}</div>}
+          {intel?.evidence_count ? <><div className="intel-columns"><div><h3>可能流程</h3><div className="stage-flow">{intel.stages.map(([stage, count]) => <span key={stage}>{stage}<small>{count} 条</small></span>)}</div></div><div><h3>高频考点</h3><div className="tags">{intel.topics.map(([topic, count]) => <span key={topic}>{topic} · {count}</span>)}</div></div></div>
+          <div className="question-ledger"><h3>问题样本</h3>{intel.questions.length ? intel.questions.map((question, index) => <article key={question.normalized_question}><span>{String(index + 1).padStart(2, "0")}</span><div><strong>{question.raw_question}</strong><small>{[question.stage, question.topic, `${question.sample_count} 篇提到`].filter(Boolean).join(" · ")}</small></div></article>) : <p className="muted">已找到面经，但尚未抽取到明确的问题句。</p>}</div>
+          <div className="evidence-ledger"><h3>原始面经</h3>{intel.items.map((item) => <article key={item.evidence_item_id}><div><strong>{item.title}</strong><small>{tierCopy[item.relevance_tier] || item.relevance_tier} · 相关度 {Math.round(item.relevance_score * 100)}% · {item.match_reasons.join("、")}</small></div>{item.source_url && <a href={item.source_url} target="_blank" rel="noreferrer">原文 ↗</a>}</article>)}</div></> : <Empty title="还没有这个岗位的面经证据" body="系统会用公司、岗位别名和面试阶段生成搜索词。需要登录时，浏览器扩展会在牛客页面等待你确认。" />}
+        </div>}
+
+        {props.tab === "preparation" && <div className="dossier-section"><SectionLead eyebrow="匹配缺口 × 面经高频" title="只准备这个岗位最值得准备的内容" action="生成准备计划" busy={props.busy === "preparation"} disabled={!target.resume_id} onAction={props.onPrepare} />{prep ? <div className="preparation-layout"><Report title="准备重点" items={prep.focus_topics} /><Report title="主要风险" items={prep.risk_items} /><Report title="行动清单" items={prep.action_items} />{prep.citations.length > 0 && <div className="report-card"><h3>依据</h3>{prep.citations.map((item) => <p key={item.title}>{item.source_url ? <a href={item.source_url} target="_blank" rel="noreferrer">{item.title} ↗</a> : item.title}</p>)}</div>}</div> : <Empty title="还没有岗位准备计划" body="先完成匹配并搜集一些面经，计划会同时考虑 JD 重要度、简历薄弱项和真实问题样本。" />}</div>}
+
+        {props.tab === "progress" && <div className="dossier-section"><SectionLead eyebrow="材料与进度" title="从准备完成到拿到结果" action="打开求职进度" onAction={props.onNavigateProgress} /><div className="progress-bridge"><span className={props.workspace.application ? "done" : ""}>{props.workspace.application ? "已有投递记录" : "尚未创建投递"}</span><h3>{props.workspace.application?.status ? `当前状态：${props.workspace.application.status}` : "准备好后，再进入投递动作"}</h3><p>定向简历、材料生成、浏览器投递辅助和面试时间线仍在独立的求职进度页管理；这里保留岗位上下文和当前状态。</p></div></div>}
+      </>}
+    </section>
+  </div>;
+}
+
+function StatusNode({ done, title, note }: { done: boolean; title: string; note: string }) { return <div className={done ? "done" : ""}><span>{done ? "✓" : ""}</span><div><strong>{title}</strong><small>{note}</small></div></div>; }
+function SummaryCard({ label, value, note }: { label: string; value: string; note: string }) { return <article><span>{label}</span><strong>{value}</strong><small>{note}</small></article>; }
+function SectionLead({ eyebrow, title, action, secondary, busy, disabled, onAction, onSecondary }: { eyebrow: string; title: string; action?: string; secondary?: string; busy?: boolean; disabled?: boolean; onAction?: () => void; onSecondary?: () => void }) { return <header className="section-lead"><div><span className="eyebrow">{eyebrow}</span><h2>{title}</h2></div><div>{secondary && <button className="secondary-button" onClick={onSecondary}>{secondary}</button>}{action && <button disabled={disabled || busy} onClick={onAction}>{busy ? "处理中…" : action}</button>}</div></header>; }
+function Report({ title, items }: { title: string; items: string[] }) { return <div className="report-card"><h3>{title}</h3>{items.length ? <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul> : <p className="muted">暂无明显问题</p>}</div>; }
+function Empty({ title, body }: { title: string; body: string }) { return <div className="dossier-empty"><strong>{title}</strong><p>{body}</p></div>; }

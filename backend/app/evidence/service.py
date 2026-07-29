@@ -13,7 +13,7 @@ from app.core.paths import DATA_DIR
 from app.db.session import get_connection
 from app.evidence.chunking import chunk_text
 from app.schemas.evidence import EvidenceDeleteResponse, EvidenceItemResponse, EvidenceTextResponse, TextImportRequest
-from app.storage.file_store import write_text_artifact
+from app.storage.file_store import write_text_artifact, write_web_artifact
 from app.storage.hash import sha256_text, short_hash
 
 
@@ -38,6 +38,7 @@ def ensure_source(conn: sqlite3.Connection, source_type: str) -> str:
 def default_credibility(source_type: str) -> float:
     weights = {
         "official_site": 0.9,
+        "company_career": 0.9,
         "job_board": 0.72,
         "user_upload": 0.7,
         "manual_text": 0.45,
@@ -55,7 +56,17 @@ def import_text_evidence(payload: TextImportRequest) -> EvidenceItemResponse:
     artifact_id = f"art_{short_hash(payload.title + content_hash + now)}"
     snapshot_id = f"snap_{artifact_id}"
     evidence_id = f"ev_{short_hash(payload.item_type + content_hash + now)}"
-    artifact_path, snapshot_path = write_text_artifact(artifact_id, payload.text)
+    if payload.raw_original is not None:
+        artifact_type = payload.raw_original_type or "raw"
+        artifact_path, raw_text_path, snapshot_path = write_web_artifact(
+            artifact_id, payload.text, payload.raw_original, artifact_type
+        )
+        snapshot_type = artifact_type
+    else:
+        artifact_type = "text"
+        artifact_path, snapshot_path = write_text_artifact(artifact_id, payload.text)
+        raw_text_path = artifact_path
+        snapshot_type = "text"
 
     conn = get_connection()
     try:
@@ -65,15 +76,16 @@ def import_text_evidence(payload: TextImportRequest) -> EvidenceItemResponse:
             INSERT INTO raw_artifacts
             (id, source_id, artifact_type, source_url, title, original_path, raw_text_path,
              content_hash, imported_at, collected_at, license_note, user_visibility)
-            VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, ?, ?, 'private')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'private')
             """,
             (
                 artifact_id,
                 source_id,
+                artifact_type,
                 payload.source_url,
                 payload.title,
                 artifact_path,
-                artifact_path,
+                raw_text_path,
                 content_hash,
                 now,
                 now,
@@ -84,9 +96,9 @@ def import_text_evidence(payload: TextImportRequest) -> EvidenceItemResponse:
             """
             INSERT INTO source_snapshots
             (id, artifact_id, snapshot_type, snapshot_path, content_hash, captured_at)
-            VALUES (?, ?, 'text', ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (snapshot_id, artifact_id, snapshot_path, content_hash, now),
+            (snapshot_id, artifact_id, snapshot_type, snapshot_path, content_hash, now),
         )
         credibility = compute_base_credibility(conn, payload)
         conn.execute(
@@ -101,7 +113,7 @@ def import_text_evidence(payload: TextImportRequest) -> EvidenceItemResponse:
                 payload.item_type,
                 payload.title,
                 payload.text,
-                json.dumps({"source_url": payload.source_url}, ensure_ascii=False),
+                json.dumps({"source_url": payload.source_url, **payload.metadata}, ensure_ascii=False),
                 credibility,
                 now,
             ),
@@ -202,6 +214,9 @@ def import_fetch_result(result: RawFetchResult) -> EvidenceItemResponse:
             source_type=result.source_type,
             item_type=result.item_type,
             license_note=None,
+            metadata=result.metadata,
+            raw_original=result.raw_content,
+            raw_original_type=result.raw_content_type,
         )
     )
 
@@ -368,6 +383,7 @@ def delete_evidence(evidence_id: str) -> EvidenceDeleteResponse:
             """
             SELECT ei.id AS evidence_id,
                    ei.artifact_id AS artifact_id,
+                   ra.original_path AS original_path,
                    ra.raw_text_path AS raw_text_path,
                    ss.snapshot_path AS snapshot_path
             FROM evidence_items ei
@@ -386,10 +402,13 @@ def delete_evidence(evidence_id: str) -> EvidenceDeleteResponse:
             raise ValueError("Cannot delete evidence that backs a resume; delete the resume record first.")
 
         raw_text_path = row["raw_text_path"]
+        original_path = row["original_path"]
         snapshot_path = row["snapshot_path"]
-        if raw_text_path:
+        if original_path:
+            paths_to_remove.append(original_path)
+        if raw_text_path and raw_text_path != original_path:
             paths_to_remove.append(raw_text_path)
-        if snapshot_path and snapshot_path != raw_text_path:
+        if snapshot_path and snapshot_path not in {raw_text_path, original_path}:
             paths_to_remove.append(snapshot_path)
 
         application_rows = conn.execute(
@@ -408,6 +427,7 @@ def delete_evidence(evidence_id: str) -> EvidenceDeleteResponse:
             """
             SELECT ei.id AS evidence_item_id,
                    ei.artifact_id AS artifact_id,
+                   ra.original_path AS original_path,
                    ra.raw_text_path AS raw_text_path,
                    ss.snapshot_path AS snapshot_path
             FROM match_reports mr
@@ -422,10 +442,26 @@ def delete_evidence(evidence_id: str) -> EvidenceDeleteResponse:
         match_evidence_ids = [row["evidence_item_id"] for row in match_evidence_rows]
         match_artifact_ids = [row["artifact_id"] for row in match_evidence_rows]
         for match_row in match_evidence_rows:
-            if match_row["raw_text_path"]:
+            if match_row["original_path"]:
+                paths_to_remove.append(match_row["original_path"])
+            if match_row["raw_text_path"] and match_row["raw_text_path"] != match_row["original_path"]:
                 paths_to_remove.append(match_row["raw_text_path"])
-            if match_row["snapshot_path"] and match_row["snapshot_path"] != match_row["raw_text_path"]:
+            if match_row["snapshot_path"] and match_row["snapshot_path"] not in {match_row["raw_text_path"], match_row["original_path"]}:
                 paths_to_remove.append(match_row["snapshot_path"])
+
+        browser_capture_rows = conn.execute(
+            """SELECT screenshot_path FROM browser_captures
+            WHERE evidence_item_id = ? OR evidence_item_id IN (
+              SELECT ei.id FROM evidence_items ei
+              WHERE ei.id IN (SELECT evidence_item_id FROM match_reports WHERE job_post_id IN (
+                SELECT id FROM job_posts WHERE evidence_item_id = ?
+              ))
+            )""",
+            (evidence_id, evidence_id),
+        ).fetchall()
+        for capture_row in browser_capture_rows:
+            if capture_row["screenshot_path"]:
+                paths_to_remove.append(capture_row["screenshot_path"])
 
         conn.execute(
             """

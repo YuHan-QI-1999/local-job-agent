@@ -5,6 +5,7 @@ import urllib.request
 from html import unescape
 
 from app.connectors.base import RawFetchResult, SourceConnector, SourceRef
+from app.connectors.http_safety import read_bounded, validate_public_http_url
 
 
 class UrlConnector(SourceConnector):
@@ -15,6 +16,7 @@ class UrlConnector(SourceConnector):
     async def fetch(self, ref: SourceRef) -> RawFetchResult:
         if not ref.url:
             raise ValueError("url connector requires url")
+        validate_public_http_url(ref.url)
         request = urllib.request.Request(
             ref.url,
             headers={
@@ -22,8 +24,9 @@ class UrlConnector(SourceConnector):
             },
         )
         with urllib.request.urlopen(request, timeout=20) as response:
+            validate_public_http_url(response.geturl() if hasattr(response, "geturl") else ref.url)
             content_type = response.headers.get("content-type", "")
-            raw = response.read()
+            raw = read_bounded(response)
         encoding = "utf-8"
         match = re.search(r"charset=([\w.-]+)", content_type, re.IGNORECASE)
         if match:
@@ -37,6 +40,8 @@ class UrlConnector(SourceConnector):
             source_type=self.source_type,
             item_type=str(ref.metadata.get("item_type", "web_page")),
             metadata={"content_type": content_type, **ref.metadata},
+            raw_content=html,
+            raw_content_type="html",
         )
 
 
@@ -62,4 +67,3 @@ def strip_tags(value: str) -> str:
 
 def normalize_space(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
-

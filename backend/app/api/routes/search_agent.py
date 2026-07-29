@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, BackgroundTasks, HTTPException
+
+from app.schemas.search_agent import (
+    JobSearchTargetResponse,
+    JobSearchTargetUpsert,
+    PlatformConnectorCapability,
+    SearchPlanCreateRequest,
+    SearchPlanResponse,
+    TargetCompanyResponse,
+    TargetCompanyUpsert,
+)
+from app.search_agent.service import (
+    PLATFORM_CAPABILITIES,
+    create_plan,
+    execute_plan,
+    get_plan,
+    list_companies,
+    list_plans,
+    list_targets,
+    upsert_company,
+    upsert_target,
+)
+
+
+router = APIRouter(prefix="/search-agent", tags=["search-agent"])
+
+
+@router.get("/targets", response_model=list[JobSearchTargetResponse])
+def targets() -> list[JobSearchTargetResponse]:
+    return list_targets()
+
+
+@router.post("/targets", response_model=JobSearchTargetResponse)
+def create_target(payload: JobSearchTargetUpsert) -> JobSearchTargetResponse:
+    return upsert_target(payload)
+
+
+@router.put("/targets/{target_id}", response_model=JobSearchTargetResponse)
+def update_target(target_id: str, payload: JobSearchTargetUpsert) -> JobSearchTargetResponse:
+    return upsert_target(payload, target_id)
+
+
+@router.get("/companies", response_model=list[TargetCompanyResponse])
+def companies() -> list[TargetCompanyResponse]:
+    return list_companies()
+
+
+@router.post("/companies", response_model=TargetCompanyResponse)
+def create_company(payload: TargetCompanyUpsert) -> TargetCompanyResponse:
+    return upsert_company(payload)
+
+
+@router.put("/companies/{company_id}", response_model=TargetCompanyResponse)
+def update_company(company_id: str, payload: TargetCompanyUpsert) -> TargetCompanyResponse:
+    return upsert_company(payload, company_id)
+
+
+@router.get("/platform-capabilities", response_model=list[PlatformConnectorCapability])
+def platform_capabilities() -> list[PlatformConnectorCapability]:
+    return PLATFORM_CAPABILITIES
+
+
+@router.get("/plans", response_model=list[SearchPlanResponse])
+def plans() -> list[SearchPlanResponse]:
+    return list_plans()
+
+
+@router.post("/plans", response_model=SearchPlanResponse)
+def build_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
+    try:
+        return create_plan(payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Target or company not found: {exc.args[0]}") from exc
+
+
+@router.get("/plans/{plan_id}", response_model=SearchPlanResponse)
+def plan_detail(plan_id: str) -> SearchPlanResponse:
+    try:
+        return get_plan(plan_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Search plan not found") from exc
+
+
+@router.post("/plans/{plan_id}/execute", response_model=SearchPlanResponse)
+def run_plan(plan_id: str, background_tasks: BackgroundTasks) -> SearchPlanResponse:
+    try:
+        plan = get_plan(plan_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Search plan not found") from exc
+    background_tasks.add_task(execute_plan, plan_id)
+    return plan
+

@@ -556,7 +556,7 @@ credibility_profiles (
 
 model_settings (
   id text primary key,
-  provider text,              -- openai_compatible/ollama/lmstudio
+  provider text,              -- provider preset id; credentials live outside SQLite
   base_url text,
   model text,
   embedding_model text,
@@ -567,6 +567,8 @@ model_settings (
   updated_at datetime
 )
 ```
+
+API keys are stored through the operating-system credential store when available. A permission-restricted local secret file is the fallback for environments without a usable keyring. Settings responses expose only configuration state and a masked suffix.
 
 ## Credibility 机制
 
