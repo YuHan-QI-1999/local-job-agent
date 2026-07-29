@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class JobReviewUpdate(BaseModel):
     review_status: Literal["inbox", "shortlisted", "ignored"]
+    reason: str | None = None
+    target_id: str | None = None
 
 
 class JobPostResponse(BaseModel):
@@ -25,6 +27,7 @@ class JobPostResponse(BaseModel):
     nice_to_have: list[str]
     skills: list[str]
     source_url: str | None = None
+    posted_at: str | None = None
     status: str
     review_status: str = "inbox"
     first_seen_at: str | None = None
@@ -47,3 +50,33 @@ class JobPostVersionResponse(BaseModel):
 
 class JobPostVersionListResponse(BaseModel):
     items: list[JobPostVersionResponse]
+
+
+class RecommendationFreshness(BaseModel):
+    status: Literal["new", "recent", "aging", "stale", "unknown"]
+    label: str
+    days_old: int | None = None
+
+
+class RecommendationDuplicateSignal(BaseModel):
+    possible: bool = False
+    related_job_ids: list[str] = []
+    reason: str | None = None
+
+
+class JobRecommendationResponse(BaseModel):
+    job: JobPostResponse
+    direction_id: str
+    direction_name: str
+    relevance_level: Literal["strong", "possible", "weak", "conflict"]
+    reasons: list[str] = []
+    conflicts: list[str] = []
+    feedback_effects: list[str] = []
+    freshness: RecommendationFreshness
+    duplicate: RecommendationDuplicateSignal
+    rank_score: float = Field(exclude=True)
+
+
+class JobRecommendationListResponse(BaseModel):
+    items: list[JobRecommendationResponse]
+    learned_feedback_count: int = 0

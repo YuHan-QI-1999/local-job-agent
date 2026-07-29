@@ -2,10 +2,19 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query
 
+from app.jobs.recommendations import list_recommendations
 from app.jobs.service import get_job, list_job_versions, list_jobs, parse_evidence_as_job, update_job_review_status
-from app.schemas.jobs import JobListResponse, JobPostResponse, JobPostVersionListResponse, JobReviewUpdate
+from app.schemas.jobs import JobListResponse, JobPostResponse, JobPostVersionListResponse, JobRecommendationListResponse, JobReviewUpdate
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
+
+
+@router.get("/recommendations", response_model=JobRecommendationListResponse)
+def recommendations(target_id: str, review_status: str = "inbox", limit: int = Query(default=100, ge=1, le=500)) -> JobRecommendationListResponse:
+    try:
+        return list_recommendations(target_id, review_status=review_status, limit=limit)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Search direction not found") from exc
 
 
 @router.post("/from-evidence/{evidence_id}", response_model=JobPostResponse)
@@ -32,7 +41,7 @@ def list_job_posts(
 @router.patch("/{job_id}/review", response_model=JobPostResponse)
 def update_review(job_id: str, payload: JobReviewUpdate) -> JobPostResponse:
     try:
-        return update_job_review_status(job_id, payload.review_status)
+        return update_job_review_status(job_id, payload.review_status, payload.reason, payload.target_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job post not found") from exc
     except ValueError as exc:

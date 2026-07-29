@@ -20,6 +20,10 @@ class JobSearchTargetUpsert(BaseModel):
     work_modes: list[str] = []
     include_keywords: list[str] = []
     exclude_keywords: list[str] = []
+    role_aliases: list[str] = []
+    locked_keywords: list[str] = []
+    suggested_keywords: list[str] = []
+    search_mode: Literal["strict", "balanced", "explore"] = "balanced"
     enabled: bool = True
 
 
@@ -27,6 +31,16 @@ class JobSearchTargetResponse(JobSearchTargetUpsert):
     id: str
     created_at: str
     updated_at: str
+
+
+class SearchTermPreviewResponse(BaseModel):
+    target_id: str
+    search_mode: Literal["strict", "balanced", "explore"]
+    core_roles: list[str]
+    accepted_aliases: list[str]
+    keywords: list[str]
+    exclude_keywords: list[str]
+    queries: list[str]
 
 
 class TargetCompanyUpsert(BaseModel):
@@ -93,3 +107,50 @@ class PlatformConnectorCapability(BaseModel):
     modes: list[str]
     requires_local_browser: bool
     guardrails: list[str]
+
+
+class DirectionSuggestionRequest(BaseModel):
+    resume_id: str | None = None
+    target_id: str | None = None
+
+
+class DirectionSuggestion(BaseModel):
+    value: str
+    kind: Literal["role", "keyword"]
+    source: Literal["resume", "market", "existing_target"]
+    reason: str
+    confidence: float = Field(ge=0, le=1)
+
+
+class DirectionSuggestionResponse(BaseModel):
+    items: list[DirectionSuggestion]
+
+
+class DailySearchRunCreateRequest(BaseModel):
+    target_id: str
+    platform_connectors: list[str] = []
+    include_public_search: bool = True
+    include_platform_search: bool = True
+    search_base_url: str | None = None
+
+
+class DailySearchRunResponse(BaseModel):
+    id: str
+    target_id: str
+    plan_id: str
+    status: str
+    summary: str
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+class ActionInboxItem(BaseModel):
+    id: str
+    kind: str
+    title: str
+    detail: str
+    action_label: str
+    action_view: str
+    related_id: str | None = None
+    priority: int = 0

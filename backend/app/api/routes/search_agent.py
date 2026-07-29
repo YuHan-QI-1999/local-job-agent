@@ -3,22 +3,34 @@ from __future__ import annotations
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 
 from app.schemas.search_agent import (
+    ActionInboxItem,
+    DailySearchRunCreateRequest,
+    DailySearchRunResponse,
+    DirectionSuggestionRequest,
+    DirectionSuggestionResponse,
     JobSearchTargetResponse,
     JobSearchTargetUpsert,
     PlatformConnectorCapability,
     SearchPlanCreateRequest,
     SearchPlanResponse,
+    SearchTermPreviewResponse,
     TargetCompanyResponse,
     TargetCompanyUpsert,
 )
 from app.search_agent.service import (
     PLATFORM_CAPABILITIES,
     create_plan,
+    create_daily_search_run,
+    execute_daily_search_run,
     execute_plan,
     get_plan,
     list_companies,
+    list_action_inbox,
+    list_daily_search_runs,
     list_plans,
     list_targets,
+    preview_search_terms,
+    suggest_directions,
     upsert_company,
     upsert_target,
 )
@@ -40,6 +52,42 @@ def create_target(payload: JobSearchTargetUpsert) -> JobSearchTargetResponse:
 @router.put("/targets/{target_id}", response_model=JobSearchTargetResponse)
 def update_target(target_id: str, payload: JobSearchTargetUpsert) -> JobSearchTargetResponse:
     return upsert_target(payload, target_id)
+
+
+@router.get("/targets/{target_id}/search-preview", response_model=SearchTermPreviewResponse)
+def search_preview(target_id: str) -> SearchTermPreviewResponse:
+    try:
+        return preview_search_terms(target_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Search direction not found") from exc
+
+
+@router.post("/direction-suggestions", response_model=DirectionSuggestionResponse)
+def direction_suggestions(payload: DirectionSuggestionRequest) -> DirectionSuggestionResponse:
+    try:
+        return suggest_directions(payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Resume or target not found: {exc.args[0]}") from exc
+
+
+@router.get("/daily-runs", response_model=list[DailySearchRunResponse])
+def daily_runs() -> list[DailySearchRunResponse]:
+    return list_daily_search_runs()
+
+
+@router.post("/daily-runs", response_model=DailySearchRunResponse)
+def start_daily_run(payload: DailySearchRunCreateRequest, background_tasks: BackgroundTasks) -> DailySearchRunResponse:
+    try:
+        run = create_daily_search_run(payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Search direction not found") from exc
+    background_tasks.add_task(execute_daily_search_run, run.id)
+    return run
+
+
+@router.get("/action-inbox", response_model=list[ActionInboxItem])
+def action_inbox() -> list[ActionInboxItem]:
+    return list_action_inbox()
 
 
 @router.get("/companies", response_model=list[TargetCompanyResponse])
@@ -91,4 +139,3 @@ def run_plan(plan_id: str, background_tasks: BackgroundTasks) -> SearchPlanRespo
         raise HTTPException(status_code=404, detail="Search plan not found") from exc
     background_tasks.add_task(execute_plan, plan_id)
     return plan
-

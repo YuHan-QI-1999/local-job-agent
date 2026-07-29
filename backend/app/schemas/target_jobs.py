@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -9,6 +11,12 @@ class TargetJobCreateRequest(BaseModel):
     status: str = "considering"
     priority: int = Field(default=0, ge=0, le=5)
     notes: str | None = None
+
+
+class TargetCampaignCreateRequest(BaseModel):
+    job_post_id: str = Field(min_length=1)
+    resume_id: str | None = None
+    collect_interviews: bool = True
 
 
 class TargetJobUpdateRequest(BaseModel):
@@ -46,6 +54,9 @@ class TargetJobWorkspaceResponse(BaseModel):
     latest_preparation: dict | None = None
     application: dict | None = None
     next_action: dict
+    readiness: dict = {}
+    brief: dict = {}
+    practice_summary: dict = {}
 
 
 class InterviewSearchRunResponse(BaseModel):
@@ -59,3 +70,45 @@ class InterviewSearchRunResponse(BaseModel):
     browser_task_ids: list[str]
     created_at: str
 
+
+class PracticeItemCreateRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    answer_outline: str = ""
+
+
+class PracticeItemUpdateRequest(BaseModel):
+    user_answer: str | None = None
+    status: Literal["todo", "practicing", "ready"] | None = None
+
+
+class PracticeItemResponse(BaseModel):
+    id: str
+    target_job_id: str
+    source_type: str
+    prompt: str
+    answer_outline: str
+    user_answer: str
+    status: Literal["todo", "practicing", "ready"]
+    source_ref: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class InterviewDebriefCreateRequest(BaseModel):
+    stage: str = Field(min_length=1)
+    happened_at: str | None = None
+    outcome: Literal["pending", "passed", "rejected", "unknown"] = "pending"
+    difficulty: int | None = Field(default=None, ge=1, le=5)
+    questions: list[str] = []
+    went_well: list[str] = []
+    gaps: list[str] = []
+    notes: str | None = None
+    next_action: str | None = None
+
+
+class InterviewDebriefResponse(InterviewDebriefCreateRequest):
+    id: str
+    target_job_id: str
+    evidence_item_id: str | None = None
+    created_at: str
+    updated_at: str

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from app.db.session import get_connection
 from app.evidence.service import get_evidence_item, utc_now
 from app.jobs.parser import extract_company_name, list_to_json, parse_job_text
@@ -136,6 +137,7 @@ def row_to_job(row) -> JobPostResponse:
         nice_to_have=json.loads(row["nice_to_have_json"]),
         skills=json.loads(row["skills_json"]),
         source_url=row["source_url"],
+        posted_at=row["posted_at"],
         status=row["status"],
         review_status=row["review_status"],
         first_seen_at=row["first_seen_at"],
@@ -211,13 +213,19 @@ def get_job(job_id: str) -> JobPostResponse:
         conn.close()
 
 
-def update_job_review_status(job_id: str, review_status: str) -> JobPostResponse:
+def update_job_review_status(job_id: str, review_status: str, reason: str | None = None,
+                             target_id: str | None = None) -> JobPostResponse:
     if review_status not in {"inbox", "shortlisted", "ignored"}:
         raise ValueError(f"invalid review status: {review_status}")
     get_job(job_id)
     conn = get_connection()
     try:
         conn.execute("UPDATE job_posts SET review_status=? WHERE id=?", (review_status, job_id))
+        if reason:
+            conn.execute(
+                "INSERT INTO job_feedback (id, job_post_id, target_id, feedback_type, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (f"feedback_{uuid.uuid4().hex[:16]}", job_id, target_id, review_status, reason.strip(), utc_now()),
+            )
         conn.commit()
     finally:
         conn.close()

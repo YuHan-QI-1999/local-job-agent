@@ -4,21 +4,31 @@ import asyncio
 import json
 import uuid
 import urllib.parse
+from collections import Counter
 
 from app.connectors.base import SearchQuery
 from app.connectors.company_career import CompanyCareerConnector
 from app.connectors.web_job_search import WebJobSearchConnector
 from app.evidence.service import utc_now
 from app.schemas.search_agent import (
+    ActionInboxItem,
+    DailySearchRunCreateRequest,
+    DailySearchRunResponse,
+    DirectionSuggestion,
+    DirectionSuggestionRequest,
+    DirectionSuggestionResponse,
     JobSearchTargetResponse,
     JobSearchTargetUpsert,
     PlatformConnectorCapability,
     SearchPlanCreateRequest,
     SearchPlanResponse,
     SearchPlanStepResponse,
+    SearchTermPreviewResponse,
     TargetCompanyResponse,
     TargetCompanyUpsert,
 )
+from app.jobs.service import list_jobs
+from app.resumes.service import get_resume
 from app.search_agent.repository import SearchAgentRepository
 from app.storage.hash import short_hash
 from app.tasks.service import get_task, run_import_task
@@ -57,22 +67,28 @@ def upsert_target(payload: JobSearchTargetUpsert, target_id: str | None = None) 
         target_id, payload.name, _dump(payload.roles), _dump(payload.cities), payload.salary_min_k,
         payload.salary_max_k, payload.experience, payload.education, payload.candidate_type, payload.job_type,
         _dump(payload.industries), _dump(payload.company_sizes), _dump(payload.work_modes),
-        _dump(payload.include_keywords), _dump(payload.exclude_keywords), int(payload.enabled), created_at, now,
+        _dump(payload.include_keywords), _dump(payload.exclude_keywords), _dump(payload.role_aliases),
+        _dump(payload.locked_keywords), _dump(payload.suggested_keywords), payload.search_mode,
+        int(payload.enabled), created_at, now,
     )
     repo.execute(
         """
         INSERT INTO job_search_targets
         (id, name, roles_json, cities_json, salary_min_k, salary_max_k, experience, education,
          candidate_type, job_type, industries_json, company_sizes_json, work_modes_json,
-         include_keywords_json, exclude_keywords_json, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         include_keywords_json, exclude_keywords_json, role_aliases_json, locked_keywords_json,
+         suggested_keywords_json, search_mode, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, roles_json=excluded.roles_json,
           cities_json=excluded.cities_json, salary_min_k=excluded.salary_min_k,
           salary_max_k=excluded.salary_max_k, experience=excluded.experience,
           education=excluded.education, candidate_type=excluded.candidate_type, job_type=excluded.job_type,
           industries_json=excluded.industries_json, company_sizes_json=excluded.company_sizes_json,
           work_modes_json=excluded.work_modes_json, include_keywords_json=excluded.include_keywords_json,
-          exclude_keywords_json=excluded.exclude_keywords_json, enabled=excluded.enabled, updated_at=excluded.updated_at
+          exclude_keywords_json=excluded.exclude_keywords_json, role_aliases_json=excluded.role_aliases_json,
+          locked_keywords_json=excluded.locked_keywords_json,
+          suggested_keywords_json=excluded.suggested_keywords_json, search_mode=excluded.search_mode,
+          enabled=excluded.enabled, updated_at=excluded.updated_at
         """,
         values,
     )
@@ -88,6 +104,22 @@ def get_target(target_id: str) -> JobSearchTargetResponse:
 
 def list_targets() -> list[JobSearchTargetResponse]:
     return [_target_from_row(row) for row in repo.fetch_all("SELECT * FROM job_search_targets ORDER BY created_at DESC")]
+
+
+def preview_search_terms(target_id: str) -> SearchTermPreviewResponse:
+    target = get_target(target_id)
+    roles = _search_roles(target)
+    keywords = _search_keywords(target)
+    cities = target.cities or [""]
+    queries = [
+        " ".join(part for part in [role, *keywords, city, "招聘"] if part).strip()
+        for role in roles for city in cities
+    ]
+    return SearchTermPreviewResponse(
+        target_id=target.id, search_mode=target.search_mode, core_roles=target.roles,
+        accepted_aliases=target.role_aliases, keywords=keywords,
+        exclude_keywords=target.exclude_keywords, queries=_dedupe(queries),
+    )
 
 
 def upsert_company(payload: TargetCompanyUpsert, company_id: str | None = None) -> TargetCompanyResponse:
@@ -130,7 +162,7 @@ def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
     estimated_pages = 0
 
     for company in companies:
-        keywords = _dedupe([*target.roles, *target.include_keywords, *company.target_keywords])
+        keywords = _dedupe([*_search_roles(target), *_search_keywords(target), *company.target_keywords])
         if company.career_url:
             query = {
                 "start_urls": [company.career_url], "keywords": keywords,
@@ -146,7 +178,7 @@ def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
 
     if payload.include_public_search:
         cities = target.cities or [""]
-        for role in target.roles:
+        for role in _search_roles(target):
             for city in cities:
                 query = _public_query(target, payload, role=role, city=city, purpose="discover_jobs")
                 label = f"公开搜索：{role}" + (f" / {city}" if city else "")
@@ -159,6 +191,8 @@ def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
                 continue
             query = {
                 "target_id": target.id, "mode": mode, "roles": target.roles, "cities": target.cities,
+                "role_aliases": target.role_aliases, "keywords": _search_keywords(target),
+                "exclude_keywords": target.exclude_keywords, "search_mode": target.search_mode,
                 "source_url": payload.platform_search_urls.get(capability.connector_id),
             }
             reason = "需要用户在本地授权浏览器中登录并确认搜索条件；验证码或风控必须由用户处理。"
@@ -177,6 +211,163 @@ def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
             [row[:2] + (index,) + row[2:] for index, row in enumerate(step_rows)],
         )
     return get_plan(plan_id)
+
+
+def suggest_directions(payload: DirectionSuggestionRequest) -> DirectionSuggestionResponse:
+    target = get_target(payload.target_id) if payload.target_id else None
+    resume = get_resume(payload.resume_id) if payload.resume_id else None
+    existing = set(_dedupe([
+        *(target.roles if target else []), *(target.role_aliases if target else []),
+        *(target.include_keywords if target else []), *(target.suggested_keywords if target else []),
+    ]))
+    items: list[DirectionSuggestion] = []
+
+    if resume:
+        profile_skills = [str(item).strip() for item in resume.profile.get("skills", []) if str(item).strip()]
+        resume_text = f"{resume.target_direction or ''} {resume.raw_text}".lower()
+        role_rules = (
+            ("后端开发", ("java", "spring", "python", "django", "flask", "go", "redis", "mysql")),
+            ("前端开发", ("react", "vue", "typescript", "javascript", "前端")),
+            ("数据分析", ("sql", "tableau", "power bi", "数据分析", "excel")),
+            ("大模型应用开发", ("llm", "rag", "agent", "大模型", "langchain")),
+            ("产品经理", ("产品经理", "需求分析", "prd", "用户研究")),
+            ("算法工程师", ("pytorch", "tensorflow", "机器学习", "深度学习", "算法")),
+        )
+        for role, tokens in role_rules:
+            matched = [token for token in tokens if token in resume_text]
+            if matched and role not in existing:
+                items.append(DirectionSuggestion(
+                    value=role, kind="role", source="resume", confidence=min(0.9, 0.58 + len(matched) * 0.08),
+                    reason=f"简历中出现了 {', '.join(matched[:3])} 等相关经历或技能。",
+                ))
+        for skill in profile_skills[:12]:
+            if skill not in existing:
+                items.append(DirectionSuggestion(
+                    value=skill, kind="keyword", source="resume", confidence=0.72,
+                    reason="该技能已从简历中识别，可用于扩大相关岗位的召回。",
+                ))
+
+        skill_set = {skill.lower() for skill in profile_skills}
+        market_titles: Counter[str] = Counter()
+        for job in list_jobs(limit=500):
+            job_skills = {str(skill).lower() for skill in job.skills}
+            if skill_set and skill_set.intersection(job_skills):
+                market_titles[job.title.strip()] += 1
+        for title, count in market_titles.most_common(5):
+            if title and title not in existing and not any(item.value == title for item in items):
+                items.append(DirectionSuggestion(
+                    value=title, kind="role", source="market", confidence=min(0.86, 0.6 + count * 0.04),
+                    reason=f"本地已收录岗位中有 {count} 个同名方向与简历技能重合。",
+                ))
+
+    if target:
+        for value in target.suggested_keywords:
+            if value not in existing:
+                items.append(DirectionSuggestion(
+                    value=value, kind="keyword", source="existing_target", confidence=0.7,
+                    reason="这是该方向此前保留的扩展搜索词。",
+                ))
+    unique: dict[tuple[str, str], DirectionSuggestion] = {}
+    for item in sorted(items, key=lambda candidate: candidate.confidence, reverse=True):
+        unique.setdefault((item.kind, item.value.lower()), item)
+    return DirectionSuggestionResponse(items=list(unique.values())[:16])
+
+
+def create_daily_search_run(payload: DailySearchRunCreateRequest) -> DailySearchRunResponse:
+    target = get_target(payload.target_id)
+    connectors = (
+        payload.platform_connectors or [item.connector_id for item in PLATFORM_CAPABILITIES]
+    ) if payload.include_platform_search else []
+    plan = create_plan(SearchPlanCreateRequest(
+        target_id=target.id,
+        include_public_search=payload.include_public_search,
+        search_base_url=payload.search_base_url,
+        platform_modes=["condition_form"] if connectors else [],
+        platform_connectors=connectors,
+    ))
+    now = utc_now()
+    run_id = f"daily_{uuid.uuid4().hex[:16]}"
+    sources = [label for enabled, label in (
+        (payload.include_public_search, "公开来源"), (bool(connectors), f"{len(connectors)} 个招聘平台")
+    ) if enabled]
+    summary = f"正在为“{target.name}”搜索，{'与'.join(sources) or '本地计划'}已进入队列。"
+    repo.execute(
+        """INSERT INTO daily_search_runs
+        (id, target_id, plan_id, status, summary, created_at, started_at)
+        VALUES (?, ?, ?, 'running', ?, ?, ?)""",
+        (run_id, target.id, plan.id, summary, now, now),
+    )
+    return get_daily_search_run(run_id)
+
+
+def execute_daily_search_run(run_id: str) -> None:
+    run = get_daily_search_run(run_id)
+    plan = execute_plan(run.plan_id)
+    status = "waiting_user" if plan.status == "waiting_user" else plan.status
+    found_count = sum(step.result_count for step in plan.steps)
+    summary = f"本轮已发现 {found_count} 个岗位线索。" if found_count else "自动搜索已执行；已登录平台任务可能需要你确认页面。"
+    repo.execute(
+        "UPDATE daily_search_runs SET status=?, summary=?, finished_at=? WHERE id=?",
+        (status, summary, utc_now(), run_id),
+    )
+
+
+def get_daily_search_run(run_id: str) -> DailySearchRunResponse:
+    row = repo.fetch_one("SELECT * FROM daily_search_runs WHERE id=?", (run_id,))
+    if row is None:
+        raise KeyError(run_id)
+    return DailySearchRunResponse(**dict(row))
+
+
+def list_daily_search_runs(limit: int = 30) -> list[DailySearchRunResponse]:
+    return [DailySearchRunResponse(**dict(row)) for row in repo.fetch_all(
+        "SELECT * FROM daily_search_runs ORDER BY created_at DESC LIMIT ?", (limit,)
+    )]
+
+
+def list_action_inbox() -> list[ActionInboxItem]:
+    items: list[ActionInboxItem] = []
+    for row in repo.fetch_all(
+        """SELECT id, platform, user_action_reason FROM browser_tasks
+        WHERE status='waiting_user' ORDER BY updated_at DESC"""
+    ):
+        items.append(ActionInboxItem(
+            id=f"browser:{row['id']}", kind="browser_action", title=f"继续 {row['platform']} 页面任务",
+            detail=row["user_action_reason"] or "请检查登录、验证码或当前搜索条件。",
+            action_label="现在处理", action_view="search", related_id=row["id"], priority=100,
+        ))
+    for row in repo.fetch_all(
+        """SELECT tj.id, tj.resume_id, jp.title,
+                  (SELECT COUNT(*) FROM match_reports mr WHERE mr.job_post_id=tj.job_post_id) AS match_count,
+                  (SELECT COUNT(*) FROM preparation_reports pr WHERE pr.job_post_id=tj.job_post_id) AS prep_count
+           FROM target_jobs tj JOIN job_posts jp ON jp.id=tj.job_post_id
+           WHERE tj.status NOT IN ('rejected', 'archived') ORDER BY tj.updated_at DESC LIMIT 8"""
+    ):
+        if not row["resume_id"]:
+            title, detail = f"为“{row['title']}”选择简历", "没有简历就无法生成真实的匹配和准备建议。"
+        elif not row["match_count"]:
+            title, detail = f"继续分析“{row['title']}”", "这个重点岗位还没有完成简历匹配分析。"
+        elif not row["prep_count"]:
+            title, detail = f"准备“{row['title']}”", "匹配已经完成，可以生成第一版岗位准备内容。"
+        else:
+            continue
+        items.append(ActionInboxItem(
+            id=f"target:{row['id']}", kind="target_action", title=title, detail=detail,
+            action_label="打开岗位", action_view="targets", related_id=row["id"], priority=70,
+        ))
+    if not list_targets():
+        items.append(ActionInboxItem(
+            id="setup:direction", kind="setup", title="先确认你的求职方向",
+            detail="系统可以从简历和已收录岗位给出建议，但核心岗位词始终由你决定。",
+            action_label="设置方向", action_view="directions", priority=90,
+        ))
+    elif not list_daily_search_runs(limit=1):
+        items.append(ActionInboxItem(
+            id="search:first", kind="search", title="开始第一次今日找岗",
+            detail="系统会自动生成搜索词并安排可用来源。",
+            action_label="开始找岗", action_view="home", priority=80,
+        ))
+    return sorted(items, key=lambda item: item.priority, reverse=True)
 
 
 def execute_plan(plan_id: str) -> SearchPlanResponse:
@@ -269,7 +460,7 @@ def list_plans() -> list[SearchPlanResponse]:
 
 def _public_query(target, payload, *, role=None, city=None, company=None, purpose: str) -> dict:
     resolved_role = role or target.roles[0]
-    keyword_parts = [company.name if company else "", resolved_role, city or "", "招聘 岗位"]
+    keyword_parts = [company.name if company else "", resolved_role, *_search_keywords(target), city or "", "招聘 岗位"]
     if purpose == "discover_career":
         official_host = urllib.parse.urlparse(company.official_url or "").hostname if company else None
         keyword_parts.extend(["career careers jobs join us", f"site:{official_host}" if official_host else ""])
@@ -310,7 +501,11 @@ def _target_from_row(row) -> JobSearchTargetResponse:
         education=row["education"], candidate_type=row["candidate_type"], job_type=row["job_type"],
         industries=json.loads(row["industries_json"]), company_sizes=json.loads(row["company_sizes_json"]),
         work_modes=json.loads(row["work_modes_json"]), include_keywords=json.loads(row["include_keywords_json"]),
-        exclude_keywords=json.loads(row["exclude_keywords_json"]), enabled=bool(row["enabled"]),
+        exclude_keywords=json.loads(row["exclude_keywords_json"]),
+        role_aliases=json.loads(row["role_aliases_json"]),
+        locked_keywords=json.loads(row["locked_keywords_json"]),
+        suggested_keywords=json.loads(row["suggested_keywords_json"]), search_mode=row["search_mode"],
+        enabled=bool(row["enabled"]),
         created_at=row["created_at"], updated_at=row["updated_at"],
     )
 
@@ -329,6 +524,21 @@ def _dump(value) -> str:
 
 def _dedupe(values: list[str]) -> list[str]:
     return list(dict.fromkeys(value.strip() for value in values if value and value.strip()))
+
+
+def _search_roles(target: JobSearchTargetResponse) -> list[str]:
+    if target.search_mode == "strict":
+        return _dedupe(target.roles)
+    if target.search_mode == "explore":
+        return _dedupe([*target.roles, *target.role_aliases, *target.suggested_keywords])
+    return _dedupe([*target.roles, *target.role_aliases])
+
+
+def _search_keywords(target: JobSearchTargetResponse) -> list[str]:
+    base = [*target.locked_keywords, *target.include_keywords]
+    if target.search_mode == "explore":
+        base.extend(target.suggested_keywords)
+    return _dedupe(base)
 
 
 def _looks_like_official_career(url: str, title: str) -> bool:

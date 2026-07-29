@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import applications, browser, connectors, credibility, evidence, interview, jobs, matching, memory, preparation, rag, resumes, search_agent, settings, target_jobs, tasks
+from app.api.routes import applications, automation, browser, connectors, credibility, evidence, interview, jobs, matching, memory, preparation, rag, resumes, search_agent, settings, target_jobs, tasks
+from app.automation.service import start_scheduler, stop_scheduler
 from app.credibility.service import ensure_default_profile
 from app.db.init_db import init_db
 from app.rag.settings import ensure_default_rag_settings
@@ -28,6 +29,12 @@ def startup() -> None:
     ensure_default_profile()
     ensure_default_model_settings()
     ensure_default_rag_settings()
+    start_scheduler()
+
+
+@app.on_event("shutdown")
+def shutdown() -> None:
+    stop_scheduler()
 
 
 @app.get("/health")
@@ -51,3 +58,4 @@ app.include_router(memory.router, prefix="/api")
 app.include_router(search_agent.router, prefix="/api")
 app.include_router(browser.router, prefix="/api")
 app.include_router(target_jobs.router, prefix="/api")
+app.include_router(automation.router, prefix="/api")

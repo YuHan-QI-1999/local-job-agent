@@ -99,6 +99,15 @@ CREATE TABLE IF NOT EXISTS job_post_versions (
   observed_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS job_feedback (
+  id TEXT PRIMARY KEY,
+  job_post_id TEXT NOT NULL REFERENCES job_posts(id) ON DELETE CASCADE,
+  target_id TEXT REFERENCES job_search_targets(id) ON DELETE SET NULL,
+  feedback_type TEXT NOT NULL,
+  reason TEXT,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS resumes (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -257,6 +266,10 @@ CREATE TABLE IF NOT EXISTS job_search_targets (
   work_modes_json TEXT NOT NULL DEFAULT '[]',
   include_keywords_json TEXT NOT NULL DEFAULT '[]',
   exclude_keywords_json TEXT NOT NULL DEFAULT '[]',
+  role_aliases_json TEXT NOT NULL DEFAULT '[]',
+  locked_keywords_json TEXT NOT NULL DEFAULT '[]',
+  suggested_keywords_json TEXT NOT NULL DEFAULT '[]',
+  search_mode TEXT NOT NULL DEFAULT 'balanced',
   enabled INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -299,6 +312,35 @@ CREATE TABLE IF NOT EXISTS search_plan_steps (
   user_action_reason TEXT,
   result_count INTEGER NOT NULL DEFAULT 0,
   error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_search_runs (
+  id TEXT PRIMARY KEY,
+  target_id TEXT NOT NULL REFERENCES job_search_targets(id) ON DELETE CASCADE,
+  plan_id TEXT NOT NULL REFERENCES search_plans(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'created',
+  summary TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS automation_policies (
+  id TEXT PRIMARY KEY,
+  target_id TEXT NOT NULL UNIQUE REFERENCES job_search_targets(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  run_time_local TEXT NOT NULL DEFAULT '09:00',
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  include_public_search INTEGER NOT NULL DEFAULT 1,
+  include_platform_search INTEGER NOT NULL DEFAULT 1,
+  platform_connectors_json TEXT NOT NULL DEFAULT '[]',
+  search_base_url TEXT,
+  last_run_at TEXT,
+  next_run_at TEXT,
+  last_status TEXT,
+  last_error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -435,6 +477,37 @@ CREATE TABLE IF NOT EXISTS preparation_reports (
   generated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS target_practice_items (
+  id TEXT PRIMARY KEY,
+  target_job_id TEXT NOT NULL REFERENCES target_jobs(id) ON DELETE CASCADE,
+  source_type TEXT NOT NULL DEFAULT 'user',
+  prompt TEXT NOT NULL,
+  answer_outline TEXT NOT NULL DEFAULT '',
+  user_answer TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'todo',
+  source_ref TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(target_job_id, source_type, prompt)
+);
+
+CREATE TABLE IF NOT EXISTS interview_debriefs (
+  id TEXT PRIMARY KEY,
+  target_job_id TEXT NOT NULL REFERENCES target_jobs(id) ON DELETE CASCADE,
+  evidence_item_id TEXT REFERENCES evidence_items(id) ON DELETE SET NULL,
+  stage TEXT NOT NULL,
+  happened_at TEXT,
+  outcome TEXT NOT NULL DEFAULT 'pending',
+  difficulty INTEGER,
+  questions_json TEXT NOT NULL DEFAULT '[]',
+  went_well_json TEXT NOT NULL DEFAULT '[]',
+  gaps_json TEXT NOT NULL DEFAULT '[]',
+  notes TEXT,
+  next_action TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS applications (
   id TEXT PRIMARY KEY,
   job_post_id TEXT NOT NULL REFERENCES job_posts(id),
@@ -532,6 +605,21 @@ def ensure_schema_migrations(conn) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS job_feedback (
+          id TEXT PRIMARY KEY,
+          job_post_id TEXT NOT NULL REFERENCES job_posts(id) ON DELETE CASCADE,
+          target_id TEXT REFERENCES job_search_targets(id) ON DELETE SET NULL,
+          feedback_type TEXT NOT NULL,
+          reason TEXT,
+          created_at TEXT NOT NULL
+        )
+        """
+    )
+    feedback_columns = {row["name"] for row in conn.execute("PRAGMA table_info(job_feedback)").fetchall()}
+    if "target_id" not in feedback_columns:
+        conn.execute("ALTER TABLE job_feedback ADD COLUMN target_id TEXT REFERENCES job_search_targets(id) ON DELETE SET NULL")
     task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(search_tasks)").fetchall()}
     for column, definition in (
         ("lease_owner", "TEXT"),
@@ -543,6 +631,79 @@ def ensure_schema_migrations(conn) -> None:
     plan_step_columns = {row["name"] for row in conn.execute("PRAGMA table_info(search_plan_steps)").fetchall()}
     if "step_order" not in plan_step_columns:
         conn.execute("ALTER TABLE search_plan_steps ADD COLUMN step_order INTEGER NOT NULL DEFAULT 0")
+    target_columns = {row["name"] for row in conn.execute("PRAGMA table_info(job_search_targets)").fetchall()}
+    for column, definition in (
+        ("role_aliases_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("locked_keywords_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("suggested_keywords_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("search_mode", "TEXT NOT NULL DEFAULT 'balanced'"),
+    ):
+        if column not in target_columns:
+            conn.execute(f"ALTER TABLE job_search_targets ADD COLUMN {column} {definition}")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_search_runs (
+          id TEXT PRIMARY KEY,
+          target_id TEXT NOT NULL REFERENCES job_search_targets(id) ON DELETE CASCADE,
+          plan_id TEXT NOT NULL REFERENCES search_plans(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'created',
+          summary TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          started_at TEXT,
+          finished_at TEXT
+        )
+        """
+    )
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS automation_policies (
+          id TEXT PRIMARY KEY,
+          target_id TEXT NOT NULL UNIQUE REFERENCES job_search_targets(id) ON DELETE CASCADE,
+          enabled INTEGER NOT NULL DEFAULT 0,
+          run_time_local TEXT NOT NULL DEFAULT '09:00',
+          timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+          include_public_search INTEGER NOT NULL DEFAULT 1,
+          include_platform_search INTEGER NOT NULL DEFAULT 1,
+          platform_connectors_json TEXT NOT NULL DEFAULT '[]',
+          search_base_url TEXT,
+          last_run_at TEXT,
+          next_run_at TEXT,
+          last_status TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS target_practice_items (
+          id TEXT PRIMARY KEY,
+          target_job_id TEXT NOT NULL REFERENCES target_jobs(id) ON DELETE CASCADE,
+          source_type TEXT NOT NULL DEFAULT 'user',
+          prompt TEXT NOT NULL,
+          answer_outline TEXT NOT NULL DEFAULT '',
+          user_answer TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'todo',
+          source_ref TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(target_job_id, source_type, prompt)
+        );
+        CREATE TABLE IF NOT EXISTS interview_debriefs (
+          id TEXT PRIMARY KEY,
+          target_job_id TEXT NOT NULL REFERENCES target_jobs(id) ON DELETE CASCADE,
+          evidence_item_id TEXT REFERENCES evidence_items(id) ON DELETE SET NULL,
+          stage TEXT NOT NULL,
+          happened_at TEXT,
+          outcome TEXT NOT NULL DEFAULT 'pending',
+          difficulty INTEGER,
+          questions_json TEXT NOT NULL DEFAULT '[]',
+          went_well_json TEXT NOT NULL DEFAULT '[]',
+          gaps_json TEXT NOT NULL DEFAULT '[]',
+          notes TEXT,
+          next_action TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        """
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS resume_versions (

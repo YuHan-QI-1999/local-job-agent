@@ -8,13 +8,19 @@ from collections import Counter
 from app.browser.service import create_browser_task
 from app.db.session import get_connection
 from app.evidence.service import utc_now
+from app.evidence.service import import_text_evidence
 from app.jobs.service import get_job
 from app.matching.service import analyze_match, get_match_report
 from app.preparation.service import create_preparation_report, get_preparation_report
 from app.interview.service import compute_target_relevance, link_report_to_target, list_interview_reports
-from app.resumes.service import get_resume
+from app.resumes.service import get_resume, list_resumes
 from app.schemas.browser import BrowserTaskCreateRequest
-from app.schemas.target_jobs import InterviewSearchRunResponse, TargetJobResponse, TargetJobWorkspaceResponse
+from app.schemas.evidence import TextImportRequest
+from app.schemas.target_jobs import (
+    InterviewDebriefCreateRequest, InterviewDebriefResponse, InterviewSearchRunResponse,
+    PracticeItemCreateRequest, PracticeItemResponse, PracticeItemUpdateRequest,
+    TargetJobResponse, TargetJobWorkspaceResponse,
+)
 
 
 VALID_TARGET_STATUSES = {
@@ -49,6 +55,26 @@ def create_target_job(job_post_id: str, resume_id: str | None, status: str, prio
         conn.close()
     attach_existing_interviews(target_id)
     return get_target_job(target_id)
+
+
+def create_target_campaign(job_post_id: str, resume_id: str | None = None,
+                           collect_interviews: bool = True) -> TargetJobWorkspaceResponse:
+    job = get_job(job_post_id)
+    selected_resume_id = resume_id or _select_best_resume(job.model_dump())
+    target = create_target_job(job_post_id, selected_resume_id, "considering", 1, "由岗位推荐自动建立")
+    attach_existing_interviews(target.id)
+    if selected_resume_id:
+        analyze_target_job(target.id)
+        prepare_target_job(target.id, "strict")
+    if collect_interviews:
+        try:
+            create_interview_search(target.id)
+        except ValueError:
+            # A partially parsed job can still become a campaign. The workspace
+            # will explain that company/title details are required for collection.
+            pass
+    generate_practice_plan(target.id)
+    return get_workspace(target.id)
 
 
 def update_target_job(target_id: str, *, resume_id: str | None = None, status: str | None = None,
@@ -236,6 +262,209 @@ def get_interview_search_run(run_id: str) -> InterviewSearchRunResponse:
     )
 
 
+def list_practice_items(target_id: str) -> list[PracticeItemResponse]:
+    get_target_job(target_id)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT * FROM target_practice_items WHERE target_job_id=?
+               ORDER BY CASE status WHEN 'practicing' THEN 0 WHEN 'todo' THEN 1 ELSE 2 END,
+                        created_at""",
+            (target_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_practice(item) for item in rows]
+
+
+def create_practice_item(target_id: str, payload: PracticeItemCreateRequest) -> PracticeItemResponse:
+    get_target_job(target_id)
+    return _insert_practice_item(target_id, "user", payload.prompt, payload.answer_outline, None)
+
+
+def update_practice_item(target_id: str, item_id: str, payload: PracticeItemUpdateRequest) -> PracticeItemResponse:
+    get_target_job(target_id)
+    updates: list[str] = []
+    values: list[object] = []
+    for field in ("user_answer", "status"):
+        value = getattr(payload, field)
+        if field in payload.model_fields_set:
+            updates.append(f"{field}=?")
+            values.append(value)
+    if updates:
+        updates.append("updated_at=?")
+        values.extend([utc_now(), item_id, target_id])
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                f"UPDATE target_practice_items SET {', '.join(updates)} WHERE id=? AND target_job_id=?",
+                tuple(values),
+            )
+            if not cursor.rowcount:
+                raise KeyError(item_id)
+            conn.commit()
+        finally:
+            conn.close()
+    return get_practice_item(target_id, item_id)
+
+
+def get_practice_item(target_id: str, item_id: str) -> PracticeItemResponse:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM target_practice_items WHERE id=? AND target_job_id=?", (item_id, target_id)
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise KeyError(item_id)
+    return _row_to_practice(row)
+
+
+def generate_practice_plan(target_id: str) -> list[PracticeItemResponse]:
+    target = get_target_job(target_id)
+    conn = get_connection()
+    try:
+        question_rows = conn.execute(
+            """SELECT iq.raw_question, iq.id FROM interview_questions iq
+               JOIN target_job_evidence tje ON tje.interview_report_id=iq.interview_report_id
+               WHERE tje.target_job_id=? ORDER BY tje.relevance_score DESC, iq.created_at LIMIT 8""",
+            (target_id,),
+        ).fetchall()
+        match_row = conn.execute(
+            "SELECT id FROM match_reports WHERE job_post_id=? ORDER BY created_at DESC LIMIT 1",
+            (target.job_post_id,),
+        ).fetchone()
+        prep_row = conn.execute(
+            "SELECT id FROM preparation_reports WHERE job_post_id=? ORDER BY generated_at DESC LIMIT 1",
+            (target.job_post_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    candidates: list[tuple[str, str, str | None]] = [
+        ("interview_question", row["raw_question"], row["id"]) for row in question_rows
+    ]
+    if match_row:
+        report = get_match_report(match_row["id"])
+        for risk in [*report.hard_gaps, *report.interview_risks][:5]:
+            candidates.append(("match_risk", f"面试官追问时，如何如实解释：{risk}", report.id))
+    if prep_row:
+        report = get_preparation_report(prep_row["id"])
+        for topic in report.focus_topics[:5]:
+            candidates.append(("focus_topic", f"请结合自己的项目讲清楚：{topic}", report.id))
+    seen: set[str] = set()
+    for source_type, prompt, source_ref in candidates:
+        normalized = " ".join(prompt.split()).lower()
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        _insert_practice_item(
+            target_id, source_type, prompt, _answer_outline(source_type, target), source_ref,
+        )
+        if len(seen) >= 12:
+            break
+    return list_practice_items(target_id)
+
+
+def list_debriefs(target_id: str) -> list[InterviewDebriefResponse]:
+    get_target_job(target_id)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM interview_debriefs WHERE target_job_id=? ORDER BY created_at DESC", (target_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_debrief(row) for row in rows]
+
+
+def create_debrief(target_id: str, payload: InterviewDebriefCreateRequest) -> InterviewDebriefResponse:
+    target = get_target_job(target_id)
+    now = utc_now()
+    lines = [
+        f"岗位：{target.job.get('company_name_raw') or ''} {target.job.get('title') or ''}",
+        f"面试阶段：{payload.stage}", f"结果：{payload.outcome}",
+        f"实际问题：{'；'.join(payload.questions) or '未记录'}",
+        f"表现较好：{'；'.join(payload.went_well) or '未记录'}",
+        f"需要补齐：{'；'.join(payload.gaps) or '未记录'}",
+        f"补充笔记：{payload.notes or '无'}", f"下一步：{payload.next_action or '待定'}",
+    ]
+    evidence = import_text_evidence(TextImportRequest(
+        title=f"面试复盘：{target.job.get('company_name_raw') or ''} {payload.stage}",
+        text="\n".join(lines), source_type="manual_text", item_type="interview_debrief",
+        metadata={"target_job_id": target_id, "private": True},
+    ))
+    debrief_id = f"debrief_{uuid.uuid4().hex[:16]}"
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO interview_debriefs
+            (id, target_job_id, evidence_item_id, stage, happened_at, outcome, difficulty,
+             questions_json, went_well_json, gaps_json, notes, next_action, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (debrief_id, target_id, evidence.id, payload.stage, payload.happened_at, payload.outcome,
+             payload.difficulty, json.dumps(payload.questions, ensure_ascii=False),
+             json.dumps(payload.went_well, ensure_ascii=False), json.dumps(payload.gaps, ensure_ascii=False),
+             payload.notes, payload.next_action, now, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    for question in payload.questions:
+        if question.strip():
+            _insert_practice_item(target_id, "debrief", question.strip(), _answer_outline("debrief", target), debrief_id)
+    _touch_target(target_id, "interviewing")
+    return next(item for item in list_debriefs(target_id) if item.id == debrief_id)
+
+
+def _insert_practice_item(target_id: str, source_type: str, prompt: str, answer_outline: str,
+                          source_ref: str | None) -> PracticeItemResponse:
+    now = utc_now()
+    item_id = f"practice_{uuid.uuid4().hex[:16]}"
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT OR IGNORE INTO target_practice_items
+            (id, target_job_id, source_type, prompt, answer_outline, source_ref, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (item_id, target_id, source_type, prompt.strip(), answer_outline, source_ref, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM target_practice_items WHERE target_job_id=? AND source_type=? AND prompt=?",
+            (target_id, source_type, prompt.strip()),
+        ).fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+    return _row_to_practice(row)
+
+
+def _answer_outline(source_type: str, target: TargetJobResponse) -> str:
+    facts = []
+    if target.resume:
+        facts = [fact["value"] for fact in target.resume.get("facts", []) if fact.get("status") == "confirmed"][:3]
+    material = f" 可用的已确认素材：{'、'.join(facts)}。" if facts else " 只使用简历中可核对的事实，不确定处明确说明。"
+    if source_type == "match_risk":
+        return "承认真实边界 → 说明已有的相邻经验 → 给出具体补齐计划。" + material
+    if source_type == "focus_topic":
+        return "先讲核心原理 → 再讲真实应用 → 补充取舍与常见风险。" + material
+    return "先给结论 → 用一段真实项目经历展开 → 最后说明取舍或复盘。" + material
+
+
+def _row_to_practice(row) -> PracticeItemResponse:
+    return PracticeItemResponse(**dict(row))
+
+
+def _row_to_debrief(row) -> InterviewDebriefResponse:
+    return InterviewDebriefResponse(
+        id=row["id"], target_job_id=row["target_job_id"], evidence_item_id=row["evidence_item_id"],
+        stage=row["stage"], happened_at=row["happened_at"], outcome=row["outcome"],
+        difficulty=row["difficulty"], questions=json.loads(row["questions_json"] or "[]"),
+        went_well=json.loads(row["went_well_json"] or "[]"), gaps=json.loads(row["gaps_json"] or "[]"),
+        notes=row["notes"], next_action=row["next_action"], created_at=row["created_at"], updated_at=row["updated_at"],
+    )
+
+
 def get_workspace(target_id: str) -> TargetJobWorkspaceResponse:
     target = get_target_job(target_id)
     conn = get_connection()
@@ -271,6 +500,14 @@ def get_workspace(target_id: str) -> TargetJobWorkspaceResponse:
         run_row = conn.execute(
             "SELECT id FROM interview_search_runs WHERE target_job_id=? ORDER BY created_at DESC LIMIT 1", (target_id,)
         ).fetchone()
+        practice_rows = conn.execute(
+            "SELECT status, COUNT(*) AS count FROM target_practice_items WHERE target_job_id=? GROUP BY status",
+            (target_id,),
+        ).fetchall()
+        latest_debrief = conn.execute(
+            "SELECT created_at FROM interview_debriefs WHERE target_job_id=? ORDER BY created_at DESC LIMIT 1",
+            (target_id,),
+        ).fetchone()
     finally:
         conn.close()
 
@@ -298,20 +535,35 @@ def get_workspace(target_id: str) -> TargetJobWorkspaceResponse:
         "items": items, "latest_search_run": get_interview_search_run(run_row["id"]).model_dump() if run_row else None,
         "coverage": _build_interview_coverage(items, stages, topics, question_rows),
     }
+    practice_counts = {row["status"]: row["count"] for row in practice_rows}
+    practice_total = sum(practice_counts.values())
+    practice_summary = {
+        "total": practice_total, "todo": practice_counts.get("todo", 0),
+        "practicing": practice_counts.get("practicing", 0), "ready": practice_counts.get("ready", 0),
+        "latest_debrief_at": latest_debrief["created_at"] if latest_debrief else None,
+    }
     if not target.resume_id:
         next_action = {"kind": "select_resume", "title": "选择用于这个岗位的简历", "view": "match"}
     elif latest_match is None:
         next_action = {"kind": "analyze", "title": "生成岗位匹配分析", "view": "match"}
+    elif not items and intelligence.get("latest_search_run"):
+        next_action = {"kind": "continue_interview_search", "title": "完成已创建的面经搜集任务", "view": "interview"}
     elif not items:
         next_action = {"kind": "collect_interviews", "title": "搜集这个岗位的面经", "view": "interview"}
     elif latest_prep is None:
         next_action = {"kind": "prepare", "title": "生成岗位准备计划", "view": "preparation"}
+    elif not practice_total:
+        next_action = {"kind": "practice", "title": "生成这个岗位的第一组练习题", "view": "practice"}
+    elif practice_counts.get("ready", 0) < practice_total:
+        next_action = {"kind": "practice", "title": "继续练习尚未掌握的问题", "view": "practice"}
     else:
-        next_action = {"kind": "continue", "title": "继续完成准备事项", "view": "preparation"}
+        next_action = {"kind": "continue", "title": "复核材料并准备投递", "view": "progress"}
+    readiness = _build_readiness(target, latest_match, intelligence, latest_prep, application, practice_summary)
+    brief = _build_campaign_brief(target, latest_match, intelligence, latest_prep)
     return TargetJobWorkspaceResponse(
         target_job=target, latest_match=latest_match, interview_intelligence=intelligence,
         latest_preparation=latest_prep, application=dict(application) if application else None,
-        next_action=next_action,
+        next_action=next_action, readiness=readiness, brief=brief, practice_summary=practice_summary,
     )
 
 
@@ -349,6 +601,48 @@ def _build_interview_coverage(items: list[dict], stages: Counter[str], topics: C
     }
 
 
+def _build_readiness(target, match: dict | None, intelligence: dict, preparation: dict | None, application,
+                     practice_summary: dict) -> dict:
+    checks = [
+        {"id": "source", "label": "岗位原文可核对", "done": bool(target.job.get("source_url"))},
+        {"id": "resume", "label": "已选择真实简历", "done": bool(target.resume_id)},
+        {"id": "match", "label": "已完成初步匹配", "done": bool(match)},
+        {"id": "interview", "label": "已有同公司或同岗位面经", "done": bool(intelligence.get("evidence_count"))},
+        {"id": "preparation", "label": "已生成岗位准备清单", "done": bool(preparation)},
+        {"id": "practice", "label": "已建立岗位练习题", "done": bool(practice_summary.get("total"))},
+    ]
+    completed = sum(1 for item in checks if item["done"])
+    gaps = [item["label"] for item in checks if not item["done"]]
+    if completed == len(checks):
+        level = "可以进入投递前复核"
+    elif completed >= 3:
+        level = "准备进行中"
+    else:
+        level = "关键信息不足"
+    if match and match.get("hard_gaps"):
+        gaps.insert(0, "需要人工判断硬性条件缺口")
+    return {
+        "level": level, "completed_steps": completed, "total_steps": len(checks),
+        "checks": checks, "gaps": gaps[:5], "application_started": bool(application),
+    }
+
+
+def _build_campaign_brief(target, match: dict | None, intelligence: dict, preparation: dict | None) -> dict:
+    score = float(match.get("total_score", 0)) if match else 0
+    fit_level = "初步匹配较高" if score >= 75 else "初步匹配一般" if score >= 45 else "需要谨慎判断"
+    return {
+        "headline": f"{target.job.get('company_name_raw') or '目标公司'} · {target.job.get('title') or '目标岗位'}",
+        "fit_level": fit_level if match else "等待匹配分析",
+        "strengths": (match.get("matched_evidence") or [])[:3] if match else [],
+        "risks": [
+            *(match.get("hard_gaps") or [])[:2], *(match.get("interview_risks") or [])[:2]
+        ] if match else [],
+        "focus_topics": (preparation.get("focus_topics") or [])[:5] if preparation else [],
+        "sample_questions": [item.get("raw_question") for item in intelligence.get("questions", [])[:5]],
+        "source_count": intelligence.get("evidence_count", 0),
+    }
+
+
 def _validate_status(status: str) -> None:
     if status not in VALID_TARGET_STATUSES:
         raise ValueError(f"invalid target job status: {status}")
@@ -378,3 +672,18 @@ def _source_name(url: str | None) -> str:
     if "maimai.cn" in url:
         return "脉脉"
     return "其他网页"
+
+
+def _select_best_resume(job: dict) -> str | None:
+    resumes = list_resumes(limit=100)
+    if not resumes:
+        return None
+    job_skills = {str(skill).strip().lower() for skill in job.get("skills", []) if str(skill).strip()}
+    title = str(job.get("title") or "").lower()
+
+    def score(resume) -> tuple[int, str]:
+        profile_skills = {str(skill).strip().lower() for skill in resume.profile.get("skills", []) if str(skill).strip()}
+        direction = (resume.target_direction or "").lower()
+        return (len(job_skills.intersection(profile_skills)) * 3 + (2 if direction and direction in title else 0), resume.updated_at)
+
+    return max(resumes, key=score).id

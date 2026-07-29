@@ -5,12 +5,16 @@ from fastapi import APIRouter, HTTPException
 from app.schemas.matching import MatchReportResponse
 from app.schemas.preparation import PreparationReportResponse
 from app.schemas.target_jobs import (
-    InterviewSearchRunResponse, TargetJobCreateRequest, TargetJobListResponse,
+    InterviewDebriefCreateRequest, InterviewDebriefResponse, InterviewSearchRunResponse,
+    PracticeItemCreateRequest, PracticeItemResponse, PracticeItemUpdateRequest,
+    TargetJobCreateRequest, TargetJobListResponse, TargetCampaignCreateRequest,
     TargetJobResponse, TargetJobUpdateRequest, TargetJobWorkspaceResponse,
 )
 from app.target_jobs.service import (
-    analyze_target_job, attach_existing_interviews, create_interview_search, create_target_job, get_target_job,
-    get_workspace, list_target_jobs, prepare_target_job, update_target_job,
+    analyze_target_job, attach_existing_interviews, create_debrief, create_interview_search,
+    create_practice_item, create_target_campaign, create_target_job, generate_practice_plan,
+    get_target_job, get_workspace, list_debriefs, list_practice_items, list_target_jobs,
+    prepare_target_job, update_practice_item, update_target_job,
 )
 
 router = APIRouter(prefix="/target-jobs", tags=["target-jobs"])
@@ -20,6 +24,16 @@ router = APIRouter(prefix="/target-jobs", tags=["target-jobs"])
 def create(payload: TargetJobCreateRequest) -> TargetJobResponse:
     try:
         return create_target_job(payload.job_post_id, payload.resume_id, payload.status, payload.priority, payload.notes)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job post or resume not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/campaigns", response_model=TargetJobWorkspaceResponse)
+def create_campaign(payload: TargetCampaignCreateRequest) -> TargetJobWorkspaceResponse:
+    try:
+        return create_target_campaign(payload.job_post_id, payload.resume_id, payload.collect_interviews)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job post or resume not found") from exc
     except ValueError as exc:
@@ -94,5 +108,53 @@ def interview_search(target_id: str) -> InterviewSearchRunResponse:
 def refresh_interview_intelligence(target_id: str) -> dict:
     try:
         return {"attached_count": attach_existing_interviews(target_id)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Target job not found") from exc
+
+
+@router.get("/{target_id}/practice", response_model=list[PracticeItemResponse])
+def practice_items(target_id: str) -> list[PracticeItemResponse]:
+    try:
+        return list_practice_items(target_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Target job not found") from exc
+
+
+@router.post("/{target_id}/practice/generate", response_model=list[PracticeItemResponse])
+def generate_practice(target_id: str) -> list[PracticeItemResponse]:
+    try:
+        return generate_practice_plan(target_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Target job not found") from exc
+
+
+@router.post("/{target_id}/practice", response_model=PracticeItemResponse)
+def add_practice(target_id: str, payload: PracticeItemCreateRequest) -> PracticeItemResponse:
+    try:
+        return create_practice_item(target_id, payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Target job not found") from exc
+
+
+@router.patch("/{target_id}/practice/{item_id}", response_model=PracticeItemResponse)
+def save_practice(target_id: str, item_id: str, payload: PracticeItemUpdateRequest) -> PracticeItemResponse:
+    try:
+        return update_practice_item(target_id, item_id, payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Practice item not found") from exc
+
+
+@router.get("/{target_id}/debriefs", response_model=list[InterviewDebriefResponse])
+def debriefs(target_id: str) -> list[InterviewDebriefResponse]:
+    try:
+        return list_debriefs(target_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Target job not found") from exc
+
+
+@router.post("/{target_id}/debriefs", response_model=InterviewDebriefResponse)
+def add_debrief(target_id: str, payload: InterviewDebriefCreateRequest) -> InterviewDebriefResponse:
+    try:
+        return create_debrief(target_id, payload)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Target job not found") from exc
