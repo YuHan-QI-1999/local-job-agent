@@ -66,7 +66,21 @@ Implemented a runnable local-first skeleton:
 - Target-job workspace schema and APIs bind a selected job and resume without prematurely creating an application record.
 - Target-job workspaces aggregate the latest match report, ranked interview evidence, question-level intelligence, preparation report, application status, and a deterministic next action.
 - Job candidates have a persisted review state (`inbox`, `shortlisted`, or `ignored`); creating/opening a target job keeps its candidate state shortlisted.
-- The job-discovery frontend is a four-step collection route: target definition, source selection, execution/preflight, and candidate-inbox triage.
+- The default frontend is organized as a lazy-mode job-search duty desk: today actions, recommendations, target campaigns, and application progress.
+- Search directions keep user-locked core roles/keywords separate from accepted role aliases and optional system-suggested exploration keywords.
+- Resume- and local-market-based direction suggestions explain their source and remain opt-in; strict, balanced, and explore modes control query expansion.
+- Daily search runs wrap internal search plans so ordinary users can start one search action while plan steps and connector details remain available under advanced details.
+- The local action inbox surfaces only required setup, browser login/CAPTCHA/condition confirmation, and unfinished target-campaign actions.
+- Candidate dismissal reasons are stored locally for future recommendation-boundary improvement.
+- Server-side job recommendations rank candidates against a selected direction and return explainable core-role, alias, required-keyword, exclusion, city, freshness, duplicate, and prior-feedback signals.
+- Feedback is associated with the active search direction; repeated company rejection and same-title direction rejection can lower later recommendations with a visible explanation.
+- Search-term preview exposes the exact saved queries, expansion mode, active keywords, and exclusions before a daily run.
+- Marking a candidate as interesting can automatically choose the best local resume, create the target campaign, run matching, attach existing interview evidence, generate initial preparation, and create bounded interview-search tasks.
+- Target workspaces expose a readiness checklist and campaign brief containing qualitative fit, strengths, risks, focus topics, sample questions, and interview-source coverage without presenting the heuristic match score as scientific precision.
+- Per-direction local automation policies schedule daily search plans while the backend process is running, with user-controlled time, timezone, public/platform source switches, last result, and next run persisted in SQLite.
+- Local browser notifications are opt-in and surface only new browser actions that need human attention; no external notification service is involved.
+- Target practice items turn interview questions, match risks, and preparation topics into editable local answer cards with todo, practicing, and ready states.
+- Interview debriefs persist actual questions, strengths, gaps, outcome, difficulty, and next action as private local evidence; actual questions are automatically returned to the target practice queue.
 - Interview evidence is linked by explainable tiers: exact company/role, close role, same company, same role, or general reference.
 - Interview question extraction persists normalized question samples with stage, topic, type, and occurrence count while preserving raw wording and source evidence.
 - Bounded Nowcoder query planning creates user-controlled local browser tasks for company/role interview-experience discovery.
@@ -189,7 +203,7 @@ cd backend
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Result: passed with 68 tests, including candidate triage persistence, target-job workspaces, interview question intelligence and coverage, bounded Nowcoder tasks, target/plan generation, public discovery execution, HTML snapshots, browser pairing/task/capture lifecycle, platform pause states, URL guardrails, and worker leases.
+Result: passed with 73 tests, including explainable recommendation feedback/duplicate/freshness signals, saved search-term preview, user-controlled direction expansion, daily-run plan wrapping, automatic target-campaign preparation/readiness, candidate triage persistence, target-job workspaces, interview question intelligence and coverage, bounded Nowcoder tasks, target/plan generation, public discovery execution, HTML snapshots, browser pairing/task/capture lifecycle, platform pause states, URL guardrails, and worker leases.
 
 Frontend build:
 

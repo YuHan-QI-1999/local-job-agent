@@ -5,6 +5,7 @@ import asyncio
 import shutil
 import json
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from app.evidence.structured_import import import_structured_evidence_file
 from app.applications.service import apply_resume_optimization, create_application, create_application_event, generate_application_materials, generate_browser_assist, generate_resume_export, generate_resume_optimization, list_application_events, update_application_event
 from app.interview.service import create_interview_report_from_evidence, list_interview_reports
 from app.jobs.service import list_job_versions, list_jobs, parse_evidence_as_job, update_job_review_status
+from app.jobs.recommendations import list_recommendations
 from app.jobs.parser import parse_job_text
 from app.matching.service import analyze_match
 from app.memory.service import list_memory_items, update_memory_item, upsert_memory_item
@@ -43,8 +45,10 @@ from app.schemas.tasks import CompanyCareerTaskRequest, JobBoardSearchTaskReques
 from app.settings.model_settings import ensure_default_model_settings, update_default_model_settings
 from app.tasks.service import create_article_url_batch_task, create_company_career_task, create_interview_source_batch_task, create_job_board_batch_task, create_job_board_search_task, create_url_batch_task, get_task, recover_unfinished_tasks, rerun_task, run_url_batch_task
 from app.tasks.worker import run_worker_once
-from app.schemas.search_agent import JobSearchTargetUpsert, SearchPlanCreateRequest, TargetCompanyUpsert
-from app.search_agent.service import create_plan, execute_plan, get_plan, upsert_company, upsert_target
+from app.schemas.search_agent import DailySearchRunCreateRequest, DirectionSuggestionRequest, JobSearchTargetUpsert, SearchPlanCreateRequest, TargetCompanyUpsert
+from app.schemas.automation import AutomationPolicyUpsert
+from app.automation.service import run_due_automation_once, upsert_policy
+from app.search_agent.service import create_daily_search_run, create_plan, execute_plan, get_plan, preview_search_terms, suggest_directions, upsert_company, upsert_target
 from app.tasks.repository import SearchTaskRepository
 from app.connectors.http_safety import validate_public_http_url
 from app.connectors.web_job_search import WebJobSearchConnector
@@ -69,10 +73,17 @@ from app.target_jobs.service import (
     analyze_target_job,
     build_interview_queries,
     create_interview_search,
+    create_target_campaign,
     create_target_job,
     get_workspace,
     prepare_target_job,
+    create_debrief,
+    generate_practice_plan,
+    list_debriefs,
+    list_practice_items,
+    update_practice_item,
 )
+from app.schemas.target_jobs import InterviewDebriefCreateRequest, PracticeItemUpdateRequest
 
 
 def test_job_parser_recognizes_mainland_brand_company_name() -> None:
@@ -96,6 +107,165 @@ def test_candidate_job_review_status_persists_and_target_shortlists() -> None:
     assert update_job_review_status(job.id, "ignored").review_status == "ignored"
     create_target_job(job.id, None, "considering", 0, None)
     assert list_jobs(review_status="shortlisted")[0].id == job.id
+
+
+def test_user_controls_direction_and_resume_suggestions_stay_optional() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    resume = import_resume(ResumeImportRequest(
+        name="LLM 后端简历",
+        text="使用 Python FastAPI 开发大模型应用，完成 RAG、Agent、Redis 和 MySQL 项目。",
+    ))
+    target = upsert_target(JobSearchTargetUpsert(
+        name="大模型应用方向",
+        roles=["大模型应用开发"],
+        cities=["上海"],
+        role_aliases=["LLM 应用工程师"],
+        locked_keywords=["Python", "RAG"],
+        suggested_keywords=["Agent"],
+        exclude_keywords=["外包"],
+        search_mode="balanced",
+    ))
+    suggestions = suggest_directions(DirectionSuggestionRequest(resume_id=resume.id, target_id=target.id))
+
+    assert target.roles == ["大模型应用开发"]
+    assert target.role_aliases == ["LLM 应用工程师"]
+    assert target.locked_keywords == ["Python", "RAG"]
+    assert target.search_mode == "balanced"
+    assert any(item.source == "resume" for item in suggestions.items)
+    assert all(item.value not in target.roles for item in suggestions.items)
+
+
+def test_daily_search_run_wraps_internal_plan_and_keeps_search_terms_visible() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(
+        name="Java 后端",
+        roles=["Java 后端"],
+        cities=["杭州"],
+        role_aliases=["服务端开发"],
+        locked_keywords=["Spring Boot"],
+        suggested_keywords=["微服务"],
+        search_mode="balanced",
+    ))
+    run = create_daily_search_run(DailySearchRunCreateRequest(
+        target_id=target.id, platform_connectors=["boss_browser"], include_public_search=True,
+    ))
+    plan = get_plan(run.plan_id)
+    public_queries = [step.query["keyword"] for step in plan.steps if step.mode == "public_search"]
+
+    assert run.status == "running"
+    assert len(public_queries) == 2
+    assert any("Java 后端" in query and "Spring Boot" in query for query in public_queries)
+    assert any("服务端开发" in query and "Spring Boot" in query for query in public_queries)
+    assert all("微服务" not in query for query in public_queries)
+
+
+def test_local_automation_runs_due_policy_and_schedules_the_next_day() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="本地值班", roles=["Python 后端"]))
+    policy = upsert_policy(target.id, AutomationPolicyUpsert(
+        enabled=True, run_time_local="09:30", timezone="Asia/Shanghai",
+        include_public_search=False, include_platform_search=False,
+    ))
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE automation_policies SET next_run_at=? WHERE id=?", ("2020-01-01T00:00:00+00:00", policy.id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    results = run_due_automation_once(datetime.now(timezone.utc))
+
+    assert len(results) == 1
+    assert results[0].daily_run_id
+    assert results[0].status == "completed"
+    assert results[0].policy.last_run_at
+    assert results[0].policy.next_run_at > results[0].policy.last_run_at
+
+
+def test_interested_job_creates_prepared_campaign_automatically() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(TextImportRequest(
+        title="Python 后端开发",
+        text="示例科技 Python 后端开发\n上海\n岗位要求：Python FastAPI Redis MySQL",
+        source_type="manual_text", item_type="job_post",
+    ))
+    job = parse_evidence_as_job(evidence.id)
+    resume = import_resume(ResumeImportRequest(
+        name="后端简历", text="Python 后端工程师，使用 FastAPI、Redis 和 MySQL 开发业务系统。",
+    ))
+    workspace = create_target_campaign(job.id, collect_interviews=False)
+
+    assert workspace.target_job.resume_id == resume.id
+    assert workspace.latest_match is not None
+    assert workspace.latest_preparation is not None
+    assert workspace.target_job.status == "preparing"
+    assert workspace.readiness["completed_steps"] >= 3
+    assert workspace.brief["fit_level"].startswith("初步匹配") or workspace.brief["fit_level"] == "需要谨慎判断"
+
+
+def test_recommendations_explain_direction_freshness_duplicates_and_feedback() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(
+        name="上海 Python 后端", roles=["Python 后端"], cities=["上海"],
+        role_aliases=["服务端开发"], locked_keywords=["FastAPI"],
+        exclude_keywords=["外包"], search_mode="balanced",
+    ))
+    first_evidence = import_text_evidence(TextImportRequest(
+        title="岗位一", text="示例科技 Python 后端\n上海\n岗位要求：Python FastAPI Redis",
+        source_url="https://example.com/jobs/one", source_type="manual_text", item_type="job_post",
+    ))
+    second_evidence = import_text_evidence(TextImportRequest(
+        title="岗位二", text="示例科技 Python 后端\n上海\n岗位要求：Python FastAPI Redis",
+        source_url="https://example.com/jobs/two", source_type="manual_text", item_type="job_post",
+    ))
+    first_job = parse_evidence_as_job(first_evidence.id)
+    second_job = parse_evidence_as_job(second_evidence.id)
+    update_job_review_status(first_job.id, "ignored", "公司不考虑", target.id)
+
+    result = list_recommendations(target.id)
+    recommendation = next(item for item in result.items if item.job.id == second_job.id)
+
+    assert any("核心岗位词" in reason for reason in recommendation.reasons)
+    assert recommendation.freshness.status == "new"
+    assert recommendation.duplicate.possible is True
+    assert first_job.id in recommendation.duplicate.related_job_ids
+    assert any("公司不考虑" in effect for effect in recommendation.feedback_effects)
+    assert recommendation.relevance_level == "conflict"
+    assert result.learned_feedback_count == 1
+
+
+def test_search_term_preview_respects_user_expansion_mode() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(
+        name="可控搜索", roles=["Java 后端"], cities=["杭州"],
+        role_aliases=["服务端开发"], locked_keywords=["Spring Boot"],
+        suggested_keywords=["微服务"], exclude_keywords=["外包"], search_mode="strict",
+    ))
+    strict = preview_search_terms(target.id)
+    upsert_target(JobSearchTargetUpsert(
+        name=target.name, roles=target.roles, cities=target.cities,
+        role_aliases=target.role_aliases, locked_keywords=target.locked_keywords,
+        suggested_keywords=target.suggested_keywords, exclude_keywords=target.exclude_keywords,
+        search_mode="explore",
+    ), target.id)
+    explore = preview_search_terms(target.id)
+
+    assert strict.queries == ["Java 后端 Spring Boot 杭州 招聘"]
+    assert all("服务端开发" not in query and "微服务" not in query for query in strict.queries)
+    assert any("服务端开发" in query for query in explore.queries)
+    assert all("微服务" in query for query in explore.queries)
 
 
 def test_evidence_job_resume_match_and_search_flow() -> None:
@@ -1065,6 +1235,41 @@ def test_target_job_workspace_links_match_interviews_and_preparation() -> None:
     assert sum(workspace.interview_intelligence["coverage"]["tier_counts"].values()) == 1
     assert workspace.interview_intelligence["items"][0]["source_url"].startswith("https://www.nowcoder.com/")
     assert workspace.latest_preparation and workspace.latest_preparation["id"] == prep.id
+
+
+def test_practice_and_debrief_flow_returns_real_questions_to_the_target() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    job_evidence = import_text_evidence(TextImportRequest(
+        title="示例科技后端岗位", text="示例科技 Python 后端工程师\n要求：Python Redis Docker",
+        source_type="manual_text", item_type="job_post",
+    ))
+    job = parse_evidence_as_job(job_evidence.id)
+    resume = import_resume(ResumeImportRequest(name="后端简历", text="使用 Python 和 Redis 开发接口服务。"))
+    target = create_target_job(job.id, resume.id, "considering", 1, None)
+    analyze_target_job(target.id)
+    prepare_target_job(target.id)
+
+    items = generate_practice_plan(target.id)
+    assert items
+    updated = update_practice_item(target.id, items[0].id, PracticeItemUpdateRequest(
+        user_answer="先说明系统边界，再讲真实项目。", status="practicing",
+    ))
+    assert updated.user_answer.startswith("先说明")
+    assert updated.status == "practicing"
+
+    debrief = create_debrief(target.id, InterviewDebriefCreateRequest(
+        stage="一面", outcome="pending", difficulty=4,
+        questions=["线上缓存击穿时如何止损？"], gaps=["故障复盘表达不够清楚"],
+        next_action="补一版故障处理回答",
+    ))
+    refreshed = list_practice_items(target.id)
+
+    assert debrief.evidence_item_id
+    assert list_debriefs(target.id)[0].questions == ["线上缓存击穿时如何止损？"]
+    assert any(item.source_type == "debrief" and "缓存击穿" in item.prompt for item in refreshed)
+    assert get_workspace(target.id).target_job.status == "interviewing"
 
 
 def test_target_interview_search_creates_bounded_nowcoder_browser_tasks() -> None:
