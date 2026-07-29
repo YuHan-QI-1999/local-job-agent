@@ -4,6 +4,7 @@ import "./styles.css";
 import { AppShell, type AppView } from "./components/AppShell";
 import { DashboardPage } from "./pages/DashboardPage";
 import { TargetJobsPage } from "./pages/TargetJobsPage";
+import { JobDiscoveryPage } from "./pages/JobDiscoveryPage";
 
 const API_BASE = (import.meta as any).env?.VITE_API_BASE ?? "http://127.0.0.1:8000/api";
 
@@ -46,6 +47,9 @@ type JobPost = {
   skills: string[];
   source_url?: string | null;
   status: string;
+  review_status: string;
+  first_seen_at?: string | null;
+  last_seen_at?: string | null;
 };
 
 type JobPostVersion = {
@@ -426,6 +430,7 @@ type BrowserTask = {
   id: string; platform: string; mode: string; status: string; page_number: number;
   discovered_count: number; captured_count: number; max_pages: number; max_jobs: number;
   requires_user_action: boolean; user_action_reason?: string | null; error?: string | null;
+  query?: Record<string, unknown>;
 };
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -683,6 +688,12 @@ function App() {
     window.addEventListener("hashchange", syncViewFromHash);
     return () => window.removeEventListener("hashchange", syncViewFromHash);
   }, []);
+
+  useEffect(() => {
+    if (activeView === "targets" && activeTargetId) {
+      loadTargetWorkspace(activeTargetId).catch((err) => setError(String(err)));
+    }
+  }, [activeView, activeTargetId]);
 
   const latestEvidence = useMemo(() => evidence[0], [evidence]);
 
@@ -1168,6 +1179,14 @@ function App() {
     window.setTimeout(() => refresh().catch((err) => setError(String(err))), 1200);
   }
 
+  async function updateJobReview(jobId: string, reviewStatus: "inbox" | "ignored") {
+    setError("");
+    await api<JobPost>(`/jobs/${jobId}/review`, {
+      method: "PATCH", body: JSON.stringify({ review_status: reviewStatus }),
+    });
+    await refresh();
+  }
+
   async function createBrowserPairing() {
     setError("");
     const pairing = await api<BrowserPairing>("/browser/pairings", {
@@ -1405,7 +1424,7 @@ function App() {
 
   return (
     <AppShell activeView={activeView} onNavigate={navigate} counts={{ jobs: jobs.length, applications: applications.length, waitingBrowser: waitingBrowserCount }}>
-      {activeView !== "targets" && <header className="page-header">
+      {activeView !== "targets" && activeView !== "search" && <header className="page-header">
         <div><span className="eyebrow">{viewMeta[activeView].eyebrow}</span><h1>{viewMeta[activeView].title}</h1><p>{viewMeta[activeView].description}</p></div>
         <button className="refresh-button" onClick={() => refresh().catch((err) => setError(String(err)))}>同步本地数据</button>
       </header>}
@@ -1437,6 +1456,9 @@ function App() {
         onPrepare={() => prepareActiveTarget().catch((err) => setError(String(err)))}
         onNavigateSearch={() => navigate("search")}
         onNavigateProgress={() => navigate("apply")}
+        browserTasks={browserTasks}
+        onResumeBrowserTask={(id) => resumeBrowserTask(id).catch((err) => setError(String(err)))}
+        onNavigateLibrary={() => navigate("library")}
       />}
 
       {(activeView === "library" || activeView === "resume") && <section className="grid page-enter">
@@ -1592,100 +1614,40 @@ function App() {
         ))}
       </section>}
 
-      {activeView === "search" && <section className="panel page-enter search-workbench">
-        <div className="section-heading">
-          <div><span className="eyebrow">搜索工作台</span><h2>岗位发现</h2></div>
-          <div className="mode-switch" role="tablist" aria-label="岗位发现方式">
-            <button className={searchMode === "agent" ? "active" : ""} onClick={() => setSearchMode("agent")}>搜索计划</button>
-            <button className={searchMode === "browser" ? "active" : ""} onClick={() => setSearchMode("browser")}>登录页桥接</button>
-            <button className={searchMode === "import" ? "active" : ""} onClick={() => setSearchMode("import")}>批量导入</button>
-          </div>
-        </div>
-        <div className={searchMode === "agent" ? "mode-panel" : "mode-panel is-hidden"}>
-        <p className="muted">从求职目标生成公开搜索与公司官网采集计划。执行前会展示渠道和预计访问页数。</p>
-        <div className="filter-grid">
-          <label>目标名称<input value={targetName} onChange={(e: any) => setTargetName(e.target.value)} /></label>
-          <label>岗位方向<input value={targetRoles} onChange={(e: any) => setTargetRoles(e.target.value)} placeholder="Java 后端,后端开发" /></label>
-          <label>城市<input value={targetCities} onChange={(e: any) => setTargetCities(e.target.value)} placeholder="上海,杭州" /></label>
-          <label>排除关键词<input value={targetExclude} onChange={(e: any) => setTargetExclude(e.target.value)} placeholder="外包,销售" /></label>
-          <label>最低月薪（K）<input type="number" min="0" value={targetSalaryMin} onChange={(e: any) => setTargetSalaryMin(e.target.value)} /></label>
-          <label>最高月薪（K）<input type="number" min="0" value={targetSalaryMax} onChange={(e: any) => setTargetSalaryMax(e.target.value)} /></label>
-          <label>经验要求<input value={targetExperience} onChange={(e: any) => setTargetExperience(e.target.value)} placeholder="3-5 年" /></label>
-          <label>学历要求<input value={targetEducation} onChange={(e: any) => setTargetEducation(e.target.value)} placeholder="本科" /></label>
-          <label>行业<input value={targetIndustries} onChange={(e: any) => setTargetIndustries(e.target.value)} placeholder="AI,互联网" /></label>
-          <label>公司规模<input value={targetCompanySizes} onChange={(e: any) => setTargetCompanySizes(e.target.value)} placeholder="500-999人,1000人以上" /></label>
-          <label>工作方式<input value={targetWorkModes} onChange={(e: any) => setTargetWorkModes(e.target.value)} placeholder="现场,混合,远程" /></label>
-          <label>招聘类型<select value={targetCandidateType} onChange={(e: any) => setTargetCandidateType(e.target.value)}><option>社招</option><option>校招</option><option>实习</option></select></label>
-          <label>岗位性质<select value={targetJobType} onChange={(e: any) => setTargetJobType(e.target.value)}><option>全职</option><option>兼职</option><option>实习</option></select></label>
-        </div>
-        <button onClick={() => createSearchTarget().catch((err) => setError(String(err)))} disabled={!targetName.trim() || !targetRoles.trim()}>
-          保存求职目标
-        </button>
-        <div className="divider" />
-        <h3>目标公司</h3>
-        <div className="filter-grid">
-          <label>公司名称<input value={companyName} onChange={(e: any) => setCompanyName(e.target.value)} /></label>
-          <label>官网 URL<input value={companyOfficialUrl} onChange={(e: any) => setCompanyOfficialUrl(e.target.value)} placeholder="https://company.example" /></label>
-          <label>Career URL（可选）<input value={companyCareerUrl} onChange={(e: any) => setCompanyCareerUrl(e.target.value)} placeholder="https://company.example/careers" /></label>
-          <label>公开搜索服务<input value={searchBaseUrl} onChange={(e: any) => setSearchBaseUrl(e.target.value)} placeholder="本地 SearXNG endpoint" /></label>
-          <label>招聘平台预留模式<select value={platformMode} onChange={(e: any) => setPlatformMode(e.target.value)}><option value="">暂不加入</option><option value="condition_form">条件表单</option><option value="search_url">搜索 URL</option><option value="current_page">当前页采集</option></select></label>
-          <label>招聘平台<select value={platformConnector} onChange={(e: any) => setPlatformConnector(e.target.value)}><option value="boss_browser">BOSS 直聘</option><option value="liepin_browser">猎聘</option><option value="zhaopin_browser">智联招聘</option></select></label>
-          {platformMode === "search_url" && <label>平台搜索 URL<input value={platformSearchUrl} onChange={(e: any) => setPlatformSearchUrl(e.target.value)} placeholder="在平台筛选后复制搜索页 URL" /></label>}
-        </div>
-        <div className="button-row">
-          <button className="secondary-button" onClick={() => createTargetCompany().catch((err) => setError(String(err)))} disabled={!companyName.trim()}>
-            添加目标公司
-          </button>
-          <button onClick={() => createSearchPlan().catch((err) => setError(String(err)))} disabled={!searchTargets.length}>
-            生成搜索计划
-          </button>
-        </div>
-        {searchTargets.map((target) => <p className="muted compact-item" key={target.id}>{target.name} / {target.roles.join("、")} / {target.cities.join("、") || "不限城市"}</p>)}
-        {targetCompanies.map((company) => <p className="muted compact-item" key={company.id}>{company.name} / {company.career_url || company.official_url || "待发现官网"}</p>)}
-        {searchPlans.map((plan) => (
-          <article className="item" key={plan.id}>
-            <h3>{plan.name}</h3>
-            <p className="muted">{plan.status} / {plan.steps.length} steps / 最多访问约 {plan.estimated_pages} 页</p>
-            <button onClick={() => executeSearchPlan(plan.id).catch((err) => setError(String(err)))} disabled={plan.status === "running"}>执行计划</button>
-            {plan.steps.map((step) => (
-              <p className="muted compact-item" key={step.id}>
-                {step.status} / {step.label} / {step.result_count} results
-                {step.requires_user_action && ` / ${step.user_action_reason}`}
-                {step.error && ` / ${step.error}`}
-              </p>
-            ))}
-          </article>
-        ))}
-        </div>
-        <div className={searchMode === "browser" ? "mode-panel" : "mode-panel is-hidden"}>
-        <div className="divider" />
-        <h3>已登录浏览器桥接</h3>
-        <p className="muted">先加载项目中的 <code>browser-extension</code> 目录，再生成配对 Token。Token 只显示这一次。</p>
-        <div className="button-row">
-          <button className="secondary-button" onClick={() => createBrowserPairing().catch((err) => setError(String(err)))}>生成扩展配对 Token</button>
-          <button className="secondary-button" onClick={() => createCurrentPageTask().catch((err) => setError(String(err)))}>创建当前页采集任务</button>
-        </div>
-        {browserPairing && (
-          <div className="report-block">
-            <p><strong>本地 API：</strong> {browserPairing.server_url}</p>
-            <p><strong>配对 Token：</strong></p>
-            <pre>{browserPairing.token}</pre>
-            <p className="muted">有效期至 {browserPairing.expires_at}。请复制到扩展弹窗，不要发送给其他人。</p>
-          </div>
-        )}
-        {browserTasks.map((task) => (
-          <article className="item compact-item" key={task.id}>
-            <h3>{task.platform} / {task.mode}</h3>
-            <p className="muted">{task.status} / page {task.page_number} / captured {task.captured_count}/{task.max_jobs}</p>
-            {task.user_action_reason && <p className="error-text">等待操作：{task.user_action_reason}</p>}
-            {task.status === "waiting_user" && <button className="secondary-button" onClick={() => resumeBrowserTask(task.id).catch((err) => setError(String(err)))}>我已处理，恢复任务</button>}
-          </article>
-        ))}
-        </div>
-      </section>}
+      {activeView === "search" && searchMode !== "import" && <JobDiscoveryPage
+        jobs={jobs}
+        targetJobs={targetJobs}
+        targets={searchTargets}
+        companies={targetCompanies}
+        plans={searchPlans}
+        browserTasks={browserTasks}
+        pairing={browserPairing}
+        draft={{ name: targetName, roles: targetRoles, cities: targetCities, exclude: targetExclude, salaryMin: targetSalaryMin, salaryMax: targetSalaryMax, experience: targetExperience, education: targetEducation, industries: targetIndustries, workModes: targetWorkModes }}
+        onDraft={(field, value) => {
+          const setters: Record<string, (next: string) => void> = { name: setTargetName, roles: setTargetRoles, cities: setTargetCities, exclude: setTargetExclude, salaryMin: setTargetSalaryMin, salaryMax: setTargetSalaryMax, experience: setTargetExperience, education: setTargetEducation, industries: setTargetIndustries, workModes: setTargetWorkModes };
+          setters[field]?.(value);
+        }}
+        source={{ platformConnector: platformMode ? platformConnector : "", platformSearchUrl, searchBaseUrl }}
+        onSource={(field, value) => { if (field === "platformConnector") { setPlatformConnector(value || "boss_browser"); setPlatformMode(value ? (platformSearchUrl ? "search_url" : "condition_form") : ""); } else if (field === "platformSearchUrl") { setPlatformSearchUrl(value); setPlatformMode(value ? "search_url" : "condition_form"); } else setSearchBaseUrl(value); }}
+        companyDraft={{ name: companyName, officialUrl: companyOfficialUrl, careerUrl: companyCareerUrl }}
+        onCompanyDraft={(field, value) => {
+          const setters: Record<string, (next: string) => void> = { name: setCompanyName, officialUrl: setCompanyOfficialUrl, careerUrl: setCompanyCareerUrl };
+          setters[field]?.(value);
+        }}
+        onSaveTarget={createSearchTarget}
+        onAddCompany={createTargetCompany}
+        onBuildPlan={createSearchPlan}
+        onRunPlan={executeSearchPlan}
+        onPair={createBrowserPairing}
+        onResumeTask={resumeBrowserTask}
+        onReview={updateJobReview}
+        onTarget={addJobToTargets}
+        onVersions={loadJobVersions}
+        onAdvancedImport={() => setSearchMode("import")}
+      />}
 
       {activeView === "search" && searchMode === "import" && <section className="panel page-enter">
-        <h2>批量采集任务</h2>
+        <div className="section-heading"><div><span className="eyebrow">高级导入</span><h2>批量采集任务</h2></div><button className="secondary-button" onClick={() => setSearchMode("agent")}>← 返回搜集向导</button></div>
         <div className="row">
           <label>
             任务名称
@@ -2289,47 +2251,8 @@ function App() {
         </div>}
       </section>}
 
-      {(activeView === "search" || activeView === "library") && <section className="grid page-enter">
-        {activeView === "search" && <div className="panel panel-wide">
-          <h2>岗位档案</h2>
-          <div className="filter-grid">
-            <input value={jobFilter.q} onChange={(e: any) => setJobFilter((previous) => ({ ...previous, q: e.target.value }))} placeholder="keyword" />
-            <input value={jobFilter.company} onChange={(e: any) => setJobFilter((previous) => ({ ...previous, company: e.target.value }))} placeholder="company" />
-            <input value={jobFilter.city} onChange={(e: any) => setJobFilter((previous) => ({ ...previous, city: e.target.value }))} placeholder="city" />
-            <input value={jobFilter.skill} onChange={(e: any) => setJobFilter((previous) => ({ ...previous, skill: e.target.value }))} placeholder="skill" />
-            <select value={jobFilter.sort} onChange={(e: any) => setJobFilter((previous) => ({ ...previous, sort: e.target.value }))}>
-              <option value="first_seen_desc">Newest</option>
-              <option value="first_seen_asc">Oldest</option>
-              <option value="title_asc">Title</option>
-              <option value="company_asc">Company</option>
-            </select>
-            <button className="secondary-button" onClick={() => refresh().catch((err) => setError(String(err)))}>Apply</button>
-          </div>
-          {jobs.map((job) => (
-            <article key={job.id} className="item">
-              <h3>{job.title}</h3>
-              <p>{[job.company_name_raw, job.city, job.salary_text, job.education, job.experience].filter(Boolean).join(" · ")}</p>
-              <p className="muted">status: {job.status}</p>
-              <div className="tags">{job.skills.map((skill) => <span key={skill}>{skill}</span>)}</div>
-              <div className="button-row">
-                <button onClick={() => addJobToTargets(job.id).catch((err) => setError(String(err)))}>
-                  {targetJobs.some((item) => item.job_post_id === job.id) ? "打开目标岗位" : "加入目标"}
-                </button>
-                <button className="secondary-button" onClick={() => loadJobVersions(job.id).catch((err) => setError(String(err)))}>
-                  查看版本
-                </button>
-              </div>
-              {jobVersions[job.id]?.map((version) => (
-                <p className="muted compact-item" key={version.id}>
-                  {version.observed_at} · {version.title} · {version.snapshot.skills?.join(", ") || "no skills"} · evidence {version.evidence_item_id}
-                </p>
-              ))}
-              {job.source_url && <a href={job.source_url} target="_blank" rel="noreferrer">Source link</a>}
-            </article>
-          ))}
-        </div>}
-
-        {activeView === "library" && <div className="panel panel-wide">
+      {activeView === "library" && <section className="grid page-enter">
+        <div className="panel panel-wide">
           <h2>原始资料</h2>
           <div className="filter-grid">
             <input value={evidenceFilter.q} onChange={(e: any) => setEvidenceFilter((previous) => ({ ...previous, q: e.target.value }))} placeholder="keyword" />
@@ -2386,7 +2309,7 @@ function App() {
               </button>
             </article>
           ))}
-        </div>}
+        </div>
       </section>}
 
       {activeView === "prepare" && <section className="panel page-enter">

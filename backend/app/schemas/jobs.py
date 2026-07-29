@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
+
+
+class JobReviewUpdate(BaseModel):
+    review_status: Literal["inbox", "shortlisted", "ignored"]
 
 
 class JobPostResponse(BaseModel):
@@ -20,6 +26,9 @@ class JobPostResponse(BaseModel):
     skills: list[str]
     source_url: str | None = None
     status: str
+    review_status: str = "inbox"
+    first_seen_at: str | None = None
+    last_seen_at: str | None = None
 
 
 class JobListResponse(BaseModel):

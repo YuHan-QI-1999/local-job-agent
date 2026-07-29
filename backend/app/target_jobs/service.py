@@ -34,6 +34,8 @@ def create_target_job(job_post_id: str, resume_id: str | None, status: str, prio
     try:
         existing = conn.execute("SELECT id FROM target_jobs WHERE job_post_id=?", (job_post_id,)).fetchone()
         if existing:
+            conn.execute("UPDATE job_posts SET review_status='shortlisted' WHERE id=?", (job_post_id,))
+            conn.commit()
             return get_target_job(existing["id"])
         conn.execute(
             """INSERT INTO target_jobs
@@ -41,6 +43,7 @@ def create_target_job(job_post_id: str, resume_id: str | None, status: str, prio
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (target_id, job_post_id, resume_id, status, priority, notes, now, now),
         )
+        conn.execute("UPDATE job_posts SET review_status='shortlisted' WHERE id=?", (job_post_id,))
         conn.commit()
     finally:
         conn.close()
@@ -293,6 +296,7 @@ def get_workspace(target_id: str) -> TargetJobWorkspaceResponse:
         "evidence_count": len(items), "sources": dict(sources), "stages": stages.most_common(),
         "topics": topics.most_common(12), "questions": [dict(item) for item in question_rows],
         "items": items, "latest_search_run": get_interview_search_run(run_row["id"]).model_dump() if run_row else None,
+        "coverage": _build_interview_coverage(items, stages, topics, question_rows),
     }
     if not target.resume_id:
         next_action = {"kind": "select_resume", "title": "选择用于这个岗位的简历", "view": "match"}
@@ -312,7 +316,8 @@ def get_workspace(target_id: str) -> TargetJobWorkspaceResponse:
 
 
 def build_interview_queries(company: str, role: str) -> list[str]:
-    simplified_role = re.sub(r"[（(].*?[)）]", "", role).strip()
+    role_without_company = re.sub(rf"^{re.escape(company)}[\s·｜|—-]*", "", role).strip()
+    simplified_role = re.sub(r"[（(].*?[)）]", "", role_without_company).strip()
     role_alias = re.sub(r"(高级|资深|初级|工程师|专家|顾问)$", "", simplified_role).strip()
     candidates = [
         f"{company} {simplified_role} 面经",
@@ -321,6 +326,27 @@ def build_interview_queries(company: str, role: str) -> list[str]:
         f"{company} {role_alias} 面试经验",
     ]
     return list(dict.fromkeys(" ".join(item.split()) for item in candidates if item.strip()))
+
+
+def _build_interview_coverage(items: list[dict], stages: Counter[str], topics: Counter[str], question_rows) -> dict:
+    tier_counts = Counter(item["relevance_tier"] for item in items)
+    gaps: list[str] = []
+    if not tier_counts.get("exact"):
+        gaps.append("缺少同公司同岗位样本")
+    if not stages:
+        gaps.append("缺少明确的一面、二面或 HR 面流程")
+    if not question_rows:
+        gaps.append("尚未抽取到可以直接练习的问题")
+    if items and all(not item.get("published_at") for item in items):
+        gaps.append("现有资料没有发布时间，时效性需要人工确认")
+    if not items:
+        gaps.append("尚未找到可用于判断的面经证据")
+    score = min(100, tier_counts.get("exact", 0) * 30 + tier_counts.get("close_role", 0) * 15 + len(stages) * 8 + min(len(question_rows), 10) * 3)
+    level = "较充分" if score >= 70 else "可参考" if score >= 35 else "信息不足"
+    return {
+        "score": score, "level": level, "tier_counts": dict(tier_counts), "gaps": gaps,
+        "stage_count": len(stages), "topic_count": len(topics), "question_count": len(question_rows),
+    }
 
 
 def _validate_status(status: str) -> None:

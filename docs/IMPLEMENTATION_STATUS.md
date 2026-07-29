@@ -65,9 +65,13 @@ Implemented a runnable local-first skeleton:
 - Interview report extraction for stages, topics, questions, role/company hints, and confidence score.
 - Target-job workspace schema and APIs bind a selected job and resume without prematurely creating an application record.
 - Target-job workspaces aggregate the latest match report, ranked interview evidence, question-level intelligence, preparation report, application status, and a deterministic next action.
+- Job candidates have a persisted review state (`inbox`, `shortlisted`, or `ignored`); creating/opening a target job keeps its candidate state shortlisted.
+- The job-discovery frontend is a four-step collection route: target definition, source selection, execution/preflight, and candidate-inbox triage.
 - Interview evidence is linked by explainable tiers: exact company/role, close role, same company, same role, or general reference.
 - Interview question extraction persists normalized question samples with stage, topic, type, and occurrence count while preserving raw wording and source evidence.
 - Bounded Nowcoder query planning creates user-controlled local browser tasks for company/role interview-experience discovery.
+- Interview intelligence includes an explainable coverage score, relevance-tier counts, process/question coverage, and explicit missing-information prompts.
+- The interview collector guides users through query scope, source preparation, extension/login preflight, and human-readable browser resume actions.
 - The browser extension supports visible, already-signed-in Nowcoder search/result/detail capture with the same login/CAPTCHA/risk-control pause boundary as job boards.
 - Preparation reports that combine resume-job gap analysis with interview evidence.
 - Evidence-grounded preparation focus topics, risk items, action items, and citations.
@@ -185,7 +189,7 @@ cd backend
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Result: passed with 67 tests, including target-job workspaces, interview question intelligence, bounded Nowcoder tasks, target/plan generation, public discovery execution, HTML snapshots, browser pairing/task/capture lifecycle, platform pause states, URL guardrails, and worker leases.
+Result: passed with 68 tests, including candidate triage persistence, target-job workspaces, interview question intelligence and coverage, bounded Nowcoder tasks, target/plan generation, public discovery execution, HTML snapshots, browser pairing/task/capture lifecycle, platform pause states, URL guardrails, and worker leases.
 
 Frontend build:
 

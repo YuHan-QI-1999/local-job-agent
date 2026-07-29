@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS job_posts (
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'new',
+  review_status TEXT NOT NULL DEFAULT 'inbox',
   content_hash TEXT NOT NULL
 );
 
@@ -509,6 +510,9 @@ def init_db() -> None:
 
 
 def ensure_schema_migrations(conn) -> None:
+    job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(job_posts)").fetchall()}
+    if "review_status" not in job_columns:
+        conn.execute("ALTER TABLE job_posts ADD COLUMN review_status TEXT NOT NULL DEFAULT 'inbox'")
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(preparation_reports)").fetchall()}
     if "scope_json" not in columns:
         conn.execute("ALTER TABLE preparation_reports ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'")

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 
 type Resume = { id: string; name: string };
 type TargetJob = {
@@ -35,6 +35,7 @@ type Workspace = {
     questions: { normalized_question: string; raw_question: string; topic?: string | null; stage?: string | null; sample_count: number }[];
     items: { evidence_item_id: string; title: string; source_url?: string | null; published_at?: string | null; relevance_tier: string; relevance_score: number; match_reasons: string[] }[];
     latest_search_run?: { status: string; queries: { query: string; status: string; found_count: number }[]; browser_task_ids: string[] } | null;
+    coverage?: { score: number; level: string; tier_counts: Record<string, number>; gaps: string[]; stage_count: number; topic_count: number; question_count: number };
   };
   latest_preparation?: { confidence_score: number; focus_topics: string[]; risk_items: string[]; action_items: string[]; citations: { title: string; source_url?: string | null }[] } | null;
   application?: { status?: string } | null;
@@ -58,6 +59,9 @@ type Props = {
   onPrepare: () => void;
   onNavigateSearch: () => void;
   onNavigateProgress: () => void;
+  browserTasks: { id: string; platform: string; status: string; captured_count: number; max_jobs: number; user_action_reason?: string | null; query?: Record<string, unknown> }[];
+  onResumeBrowserTask: (id: string) => void;
+  onNavigateLibrary: () => void;
 };
 
 const statusCopy: Record<string, string> = {
@@ -70,6 +74,8 @@ const tierCopy: Record<string, string> = {
 const tabs = [["overview", "总览"], ["match", "匹配分析"], ["interview", "面试情报"], ["preparation", "准备计划"], ["progress", "材料与进度"]];
 
 export function TargetJobsPage(props: Props) {
+  const [collectorOpen, setCollectorOpen] = useState(false);
+  const [collectorStep, setCollectorStep] = useState(1);
   if (!props.targets.length) {
     return <section className="target-empty page-enter"><span className="eyebrow">目标岗位</span><h1>先选一个真正想争取的岗位</h1><p>加入目标后，简历匹配、面经搜集、准备计划和投递进度都会围绕它展开。</p><button onClick={props.onNavigateSearch}>去岗位档案选择</button></section>;
   }
@@ -77,6 +83,8 @@ export function TargetJobsPage(props: Props) {
   const intel = props.workspace?.interview_intelligence;
   const match = props.workspace?.latest_match;
   const prep = props.workspace?.latest_preparation;
+  const interviewTasks = props.browserTasks.filter((task) => task.platform === "nowcoder" && task.query?.target_job_id === target.id);
+  const coverage = intel?.coverage;
   return <div className="target-workspace page-enter">
     <aside className="target-rail" aria-label="目标岗位列表">
       <div className="target-rail-heading"><span>目标岗位</span><strong>{props.targets.length}</strong></div>
@@ -113,8 +121,16 @@ export function TargetJobsPage(props: Props) {
 
         {props.tab === "match" && <div className="dossier-section"><SectionLead eyebrow="简历 × JD" title="这份简历为什么适合，哪里可能被追问" action="重新分析" busy={props.busy === "match"} disabled={!target.resume_id} onAction={props.onAnalyze} />{match ? <div className="report-grid"><Report title="匹配证据" items={match.matched_evidence} /><Report title="硬条件缺口" items={match.hard_gaps} /><Report title="技能缺口" items={match.skill_gaps} /><Report title="证据不足" items={match.evidence_gaps} /><Report title="面试风险" items={match.interview_risks} /><Report title="建议动作" items={match.recommendations} /></div> : <Empty title="还没有匹配分析" body="选择简历后，系统会把真实匹配、能力缺口和可能追问分开说明。" />}</div>}
 
-        {props.tab === "interview" && <div className="dossier-section"><SectionLead eyebrow="跨平台证据" title="这家公司这个岗位，可能怎么考" action="搜集牛客面经" busy={props.busy === "interview"} onAction={props.onSearchInterviews} secondary="关联已有资料" onSecondary={props.onRefreshEvidence} />
+        {props.tab === "interview" && <div className="dossier-section"><SectionLead eyebrow="跨平台证据" title="这家公司这个岗位，可能怎么考" action="开始搜集面经" busy={props.busy === "interview"} onAction={() => { setCollectorOpen(true); setCollectorStep(1); }} secondary="关联已有资料" onSecondary={props.onRefreshEvidence} />
+          {collectorOpen && <div className="interview-collector">
+            <nav>{["确认范围", "准备来源", "执行任务"].map((label, index) => <button key={label} className={collectorStep === index + 1 ? "active" : collectorStep > index + 1 ? "done" : ""} onClick={() => setCollectorStep(index + 1)}><span>{collectorStep > index + 1 ? "✓" : index + 1}</span>{label}</button>)}</nav>
+            {collectorStep === 1 && <div className="collector-body"><span className="eyebrow">搜索对象</span><h3>{target.job.company_name_raw || "公司待确认"} · {target.job.title}</h3><p>系统会先搜索同公司同岗位，再补充一面、二面、笔试和相邻岗位，不会把所有结果都当成确定事实。</p><div className="query-preview">{previewQueries(target.job.company_name_raw || "目标公司", target.job.title).map(item => <code key={item}>{item}</code>)}</div><div className="collector-actions"><button className="secondary-button" onClick={() => setCollectorOpen(false)}>取消</button><button onClick={() => setCollectorStep(2)}>确认范围 →</button></div></div>}
+            {collectorStep === 2 && <div className="collector-body"><span className="eyebrow">本轮来源</span><div className="collector-sources"><article className="active"><span>✓ 已选择</span><h3>牛客</h3><p>需要已安装扩展并登录牛客。搜索确认、验证码和风控由你处理。</p></article><article className="active"><span>✓ 自动执行</span><h3>本地已有资料</h3><p>同时重新检查资料库中已导入的面经，符合相关性条件的会自动关联。</p></article><button onClick={props.onNavigateLibrary}><span>手动补充</span><h3>链接、文本或截图</h3><p>对不适合自动采集的平台，可以打开页面后保存到本地资料库。</p></button></div><div className="collector-actions"><button className="secondary-button" onClick={() => setCollectorStep(1)}>← 返回</button><button onClick={() => setCollectorStep(3)}>检查执行步骤 →</button></div></div>}
+            {collectorStep === 3 && <div className="collector-body"><span className="eyebrow">执行前检查</span><ol className="preflight-list"><li><span>1</span><div><strong>安装并配对浏览器扩展</strong><p>扩展目录是项目中的 browser-extension；配对码可在“找岗位”的执行步骤生成。</p></div></li><li><span>2</span><div><strong>打开并登录牛客</strong><p>保持牛客标签页打开，然后点击下面的创建任务按钮。</p></div></li><li><span>3</span><div><strong>按提示确认搜索</strong><p>扩展填写搜索词后会暂停；完成搜索后在这里恢复任务。</p></div></li></ol><div className="collector-actions"><button className="secondary-button" onClick={() => setCollectorStep(2)}>← 返回</button><button disabled={props.busy === "interview"} onClick={() => { props.onRefreshEvidence(); props.onSearchInterviews(); }}>{props.busy === "interview" ? "正在创建…" : "创建搜集任务"}</button></div></div>}
+          </div>}
           {intel?.latest_search_run && <div className="search-run"><strong>最近搜集任务 · {intel.latest_search_run.status}</strong><p>{intel.latest_search_run.queries.map((item) => `${item.query}（${item.status}）`).join("　")}</p>{intel.latest_search_run.browser_task_ids.length > 0 && <small>已创建 {intel.latest_search_run.browser_task_ids.length} 个本地浏览器任务，请打开牛客并在扩展中执行。</small>}</div>}
+          {interviewTasks.map(task => <article className="browser-action interview-browser-action" key={task.id}><div><strong>牛客 · {browserStatus(task.status)}</strong><p>已保存 {task.captured_count}/{task.max_jobs} 条可见内容</p>{task.user_action_reason && <small>下一步：{browserReason(task.user_action_reason)}</small>}</div>{task.status === "waiting_user" && <button onClick={() => props.onResumeBrowserTask(task.id)}>我已处理，继续</button>}</article>)}
+          {coverage && <div className="coverage-report"><div className="coverage-score"><span>情报覆盖</span><strong>{coverage.score}</strong><small>{coverage.level}</small></div><div className="coverage-detail"><div><span>同岗样本</span><strong>{coverage.tier_counts.exact || 0}</strong></div><div><span>面试阶段</span><strong>{coverage.stage_count}</strong></div><div><span>问题样本</span><strong>{coverage.question_count}</strong></div></div><div className="coverage-gaps"><strong>{coverage.gaps.length ? "还缺什么" : "覆盖已具备可用基础"}</strong>{coverage.gaps.map(item => <p key={item}>— {item}</p>)}</div></div>}
           {intel?.evidence_count ? <><div className="intel-columns"><div><h3>可能流程</h3><div className="stage-flow">{intel.stages.map(([stage, count]) => <span key={stage}>{stage}<small>{count} 条</small></span>)}</div></div><div><h3>高频考点</h3><div className="tags">{intel.topics.map(([topic, count]) => <span key={topic}>{topic} · {count}</span>)}</div></div></div>
           <div className="question-ledger"><h3>问题样本</h3>{intel.questions.length ? intel.questions.map((question, index) => <article key={question.normalized_question}><span>{String(index + 1).padStart(2, "0")}</span><div><strong>{question.raw_question}</strong><small>{[question.stage, question.topic, `${question.sample_count} 篇提到`].filter(Boolean).join(" · ")}</small></div></article>) : <p className="muted">已找到面经，但尚未抽取到明确的问题句。</p>}</div>
           <div className="evidence-ledger"><h3>原始面经</h3>{intel.items.map((item) => <article key={item.evidence_item_id}><div><strong>{item.title}</strong><small>{tierCopy[item.relevance_tier] || item.relevance_tier} · 相关度 {Math.round(item.relevance_score * 100)}% · {item.match_reasons.join("、")}</small></div>{item.source_url && <a href={item.source_url} target="_blank" rel="noreferrer">原文 ↗</a>}</article>)}</div></> : <Empty title="还没有这个岗位的面经证据" body="系统会用公司、岗位别名和面试阶段生成搜索词。需要登录时，浏览器扩展会在牛客页面等待你确认。" />}
@@ -133,3 +149,6 @@ function SummaryCard({ label, value, note }: { label: string; value: string; not
 function SectionLead({ eyebrow, title, action, secondary, busy, disabled, onAction, onSecondary }: { eyebrow: string; title: string; action?: string; secondary?: string; busy?: boolean; disabled?: boolean; onAction?: () => void; onSecondary?: () => void }) { return <header className="section-lead"><div><span className="eyebrow">{eyebrow}</span><h2>{title}</h2></div><div>{secondary && <button className="secondary-button" onClick={onSecondary}>{secondary}</button>}{action && <button disabled={disabled || busy} onClick={onAction}>{busy ? "处理中…" : action}</button>}</div></header>; }
 function Report({ title, items }: { title: string; items: string[] }) { return <div className="report-card"><h3>{title}</h3>{items.length ? <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul> : <p className="muted">暂无明显问题</p>}</div>; }
 function Empty({ title, body }: { title: string; body: string }) { return <div className="dossier-empty"><strong>{title}</strong><p>{body}</p></div>; }
+function previewQueries(company: string, role: string) { const cleanRole = role.startsWith(company) ? role.slice(company.length).trim() : role; const shortRole = cleanRole.replace(/[（(].*?[)）]/g, "").replace(/(高级|资深|初级|工程师|专家|顾问)$/g, "").trim(); return [`${company} ${cleanRole} 面经`, `${company} ${cleanRole} 笔试`, `${company} ${shortRole} 一面 二面`]; }
+function browserStatus(status: string) { return ({ ready: "等待扩展执行", claimed: "扩展已接手", running: "正在采集", waiting_user: "需要你操作", completed: "已完成", failed: "执行失败" } as Record<string, string>)[status] || status; }
+function browserReason(reason: string) { return ({ login_required: "请先登录牛客", captcha_required: "请完成页面验证码", risk_control: "请完成安全验证", condition_confirmation: "请确认并执行搜索", layout_changed: "请确认当前页面是否仍为搜索或详情页" } as Record<string, string>)[reason] || reason; }

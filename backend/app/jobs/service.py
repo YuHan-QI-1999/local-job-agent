@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from app.db.session import get_connection
 from app.evidence.service import get_evidence_item, utc_now
-from app.jobs.parser import list_to_json, parse_job_text
+from app.jobs.parser import extract_company_name, list_to_json, parse_job_text
 from app.schemas.jobs import JobPostResponse, JobPostVersionResponse
 from app.storage.hash import sha256_text, short_hash
 
@@ -119,11 +119,12 @@ def insert_job_version(conn, job_id: str, evidence_id: str, content_hash: str, p
 
 
 def row_to_job(row) -> JobPostResponse:
+    company_name = row["company_name_raw"] or extract_company_name(row["description"])
     return JobPostResponse(
         id=row["id"],
         evidence_item_id=row["evidence_item_id"],
         title=row["title"],
-        company_name_raw=row["company_name_raw"],
+        company_name_raw=company_name,
         location=row["location"],
         city=row["city"],
         salary_text=row["salary_text"],
@@ -136,6 +137,9 @@ def row_to_job(row) -> JobPostResponse:
         skills=json.loads(row["skills_json"]),
         source_url=row["source_url"],
         status=row["status"],
+        review_status=row["review_status"],
+        first_seen_at=row["first_seen_at"],
+        last_seen_at=row["last_seen_at"],
     )
 
 
@@ -157,6 +161,7 @@ def list_jobs(
     company: str | None = None,
     city: str | None = None,
     skill: str | None = None,
+    review_status: str | None = None,
     sort: str = "first_seen_desc",
 ) -> list[JobPostResponse]:
     where = []
@@ -174,6 +179,9 @@ def list_jobs(
     if skill:
         where.append("skills_json LIKE ?")
         params.append(f"%{skill}%")
+    if review_status:
+        where.append("review_status=?")
+        params.append(review_status)
     order_by = {
         "first_seen_desc": "first_seen_at DESC",
         "first_seen_asc": "first_seen_at ASC",
@@ -201,6 +209,19 @@ def get_job(job_id: str) -> JobPostResponse:
         return row_to_job(row)
     finally:
         conn.close()
+
+
+def update_job_review_status(job_id: str, review_status: str) -> JobPostResponse:
+    if review_status not in {"inbox", "shortlisted", "ignored"}:
+        raise ValueError(f"invalid review status: {review_status}")
+    get_job(job_id)
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE job_posts SET review_status=? WHERE id=?", (review_status, job_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return get_job(job_id)
 
 
 def list_job_versions(job_id: str) -> list[JobPostVersionResponse]:

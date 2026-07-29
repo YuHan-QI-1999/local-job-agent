@@ -25,7 +25,7 @@ from app.evidence.service import delete_evidence, get_evidence_item, get_evidenc
 from app.evidence.structured_import import import_structured_evidence_file
 from app.applications.service import apply_resume_optimization, create_application, create_application_event, generate_application_materials, generate_browser_assist, generate_resume_export, generate_resume_optimization, list_application_events, update_application_event
 from app.interview.service import create_interview_report_from_evidence, list_interview_reports
-from app.jobs.service import list_job_versions, list_jobs, parse_evidence_as_job
+from app.jobs.service import list_job_versions, list_jobs, parse_evidence_as_job, update_job_review_status
 from app.jobs.parser import parse_job_text
 from app.matching.service import analyze_match
 from app.memory.service import list_memory_items, update_memory_item, upsert_memory_item
@@ -79,6 +79,23 @@ def test_job_parser_recognizes_mainland_brand_company_name() -> None:
     parsed = parse_job_text("字节跳动 大模型应用开发工程师\n北京\n岗位要求：Python、LLM、RAG")
 
     assert parsed.company_name_raw == "字节跳动"
+    assert build_interview_queries("字节跳动", "字节跳动 大模型应用开发工程师")[0] == "字节跳动 大模型应用开发工程师 面经"
+
+
+def test_candidate_job_review_status_persists_and_target_shortlists() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(TextImportRequest(
+        title="候选岗位", text="字节跳动 后端开发工程师\n北京\n岗位要求：Python Redis",
+        source_type="manual_text", item_type="job_post",
+    ))
+    job = parse_evidence_as_job(evidence.id)
+
+    assert job.review_status == "inbox"
+    assert update_job_review_status(job.id, "ignored").review_status == "ignored"
+    create_target_job(job.id, None, "considering", 0, None)
+    assert list_jobs(review_status="shortlisted")[0].id == job.id
 
 
 def test_evidence_job_resume_match_and_search_flow() -> None:
@@ -1044,6 +1061,8 @@ def test_target_job_workspace_links_match_interviews_and_preparation() -> None:
     assert workspace.latest_match and workspace.latest_match["job_post_id"] == job.id
     assert workspace.interview_intelligence["evidence_count"] == 1
     assert workspace.interview_intelligence["questions"]
+    assert workspace.interview_intelligence["coverage"]["score"] > 0
+    assert sum(workspace.interview_intelligence["coverage"]["tier_counts"].values()) == 1
     assert workspace.interview_intelligence["items"][0]["source_url"].startswith("https://www.nowcoder.com/")
     assert workspace.latest_preparation and workspace.latest_preparation["id"] == prep.id
 
