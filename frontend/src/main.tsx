@@ -5,6 +5,7 @@ import { AppShell, type AppView } from "./components/AppShell";
 import { DashboardPage } from "./pages/DashboardPage";
 import { TargetJobsPage } from "./pages/TargetJobsPage";
 import { JobDiscoveryPage } from "./pages/JobDiscoveryPage";
+import { DirectionsPage } from "./pages/DirectionsPage";
 
 const API_BASE = (import.meta as any).env?.VITE_API_BASE ?? "http://127.0.0.1:8000/api";
 
@@ -46,6 +47,7 @@ type JobPost = {
   nice_to_have: string[];
   skills: string[];
   source_url?: string | null;
+  posted_at?: string | null;
   status: string;
   review_status: string;
   first_seen_at?: string | null;
@@ -319,6 +321,9 @@ type TargetWorkspace = {
   latest_preparation?: PreparationReport | null;
   application?: { status?: string } | null;
   next_action: { kind: string; title: string; view: string };
+  readiness: { level: string; completed_steps: number; total_steps: number; checks: { id: string; label: string; done: boolean }[]; gaps: string[]; application_started: boolean };
+  brief: { headline: string; fit_level: string; strengths: string[]; risks: string[]; focus_topics: string[]; sample_questions: string[]; source_count: number };
+  practice_summary: { total: number; todo: number; practicing: number; ready: number; latest_debrief_at?: string | null };
 };
 
 type ApplicationMaterials = {
@@ -405,7 +410,43 @@ type JobSearchTarget = {
   id: string; name: string; roles: string[]; cities: string[]; salary_min_k?: number | null;
   salary_max_k?: number | null; experience?: string | null; education?: string | null;
   candidate_type?: string | null; job_type?: string | null; include_keywords: string[];
-  exclude_keywords: string[]; enabled: boolean;
+  exclude_keywords: string[]; role_aliases: string[]; locked_keywords: string[];
+  suggested_keywords: string[]; search_mode: "strict" | "balanced" | "explore"; enabled: boolean;
+};
+
+type DirectionSuggestion = {
+  value: string; kind: "role" | "keyword"; source: "resume" | "market" | "existing_target";
+  reason: string; confidence: number;
+};
+
+type JobRecommendation = {
+  job: JobPost; direction_id: string; direction_name: string;
+  relevance_level: "strong" | "possible" | "weak" | "conflict";
+  reasons: string[]; conflicts: string[]; feedback_effects: string[];
+  freshness: { status: string; label: string; days_old?: number | null };
+  duplicate: { possible: boolean; related_job_ids: string[]; reason?: string | null };
+};
+
+type SearchTermPreview = { target_id: string; search_mode: string; core_roles: string[]; accepted_aliases: string[]; keywords: string[]; exclude_keywords: string[]; queries: string[] };
+
+type DailySearchRun = { id: string; target_id: string; plan_id: string; status: string; summary: string; created_at: string; started_at?: string | null; finished_at?: string | null };
+type ActionInboxItem = { id: string; kind: string; title: string; detail: string; action_label: string; action_view: string; related_id?: string | null; priority: number };
+type AutomationPolicy = {
+  id: string; target_id: string; enabled: boolean; run_time_local: string; timezone: string;
+  include_public_search: boolean; include_platform_search: boolean; platform_connectors: string[];
+  search_base_url?: string | null; last_run_at?: string | null; next_run_at?: string | null;
+  last_status?: string | null; last_error?: string | null;
+};
+type PracticeItem = {
+  id: string; target_job_id: string; source_type: string; prompt: string; answer_outline: string;
+  user_answer: string; status: "todo" | "practicing" | "ready"; source_ref?: string | null;
+  created_at: string; updated_at: string;
+};
+type InterviewDebrief = {
+  id: string; target_job_id: string; stage: string; happened_at?: string | null;
+  outcome: "pending" | "passed" | "rejected" | "unknown"; difficulty?: number | null;
+  questions: string[]; went_well: string[]; gaps: string[]; notes?: string | null;
+  next_action?: string | null; created_at: string; updated_at: string;
 };
 
 type TargetCompany = {
@@ -504,7 +545,7 @@ const sourceTypeLabels: Record<string, string> = {
 
 function App() {
   const initialHash = window.location.hash.replace("#", "") as AppView;
-  const [activeView, setActiveView] = useState<AppView>(["home", "search", "targets", "resume", "prepare", "apply", "library", "settings"].includes(initialHash) ? initialHash : "home");
+  const [activeView, setActiveView] = useState<AppView>(["home", "search", "directions", "targets", "resume", "prepare", "apply", "library", "settings"].includes(initialHash) ? initialHash : "home");
   const [searchMode, setSearchMode] = useState<"agent" | "browser" | "import">("agent");
   const [settingsMode, setSettingsMode] = useState<"ai" | "capabilities" | "retrieval">("ai");
   const [evidence, setEvidence] = useState<EvidenceItem[]>([]);
@@ -533,6 +574,16 @@ function App() {
   const [jobFilter, setJobFilter] = useState({ q: "", company: "", city: "", skill: "", sort: "first_seen_desc" });
   const [tasks, setTasks] = useState<SearchTask[]>([]);
   const [searchTargets, setSearchTargets] = useState<JobSearchTarget[]>([]);
+  const [activeDirectionId, setActiveDirectionId] = useState("");
+  const [directionSuggestions, setDirectionSuggestions] = useState<DirectionSuggestion[]>([]);
+  const [searchTermPreview, setSearchTermPreview] = useState<SearchTermPreview | null>(null);
+  const [recommendations, setRecommendations] = useState<JobRecommendation[]>([]);
+  const [learnedFeedbackCount, setLearnedFeedbackCount] = useState(0);
+  const [directionBusy, setDirectionBusy] = useState("");
+  const [dailyRuns, setDailyRuns] = useState<DailySearchRun[]>([]);
+  const [actionInbox, setActionInbox] = useState<ActionInboxItem[]>([]);
+  const [automationPolicies, setAutomationPolicies] = useState<AutomationPolicy[]>([]);
+  const [dailyRunBusy, setDailyRunBusy] = useState(false);
   const [targetCompanies, setTargetCompanies] = useState<TargetCompany[]>([]);
   const [searchPlans, setSearchPlans] = useState<SearchPlan[]>([]);
   const [browserTasks, setBrowserTasks] = useState<BrowserTask[]>([]);
@@ -542,6 +593,8 @@ function App() {
   const [targetWorkspace, setTargetWorkspace] = useState<TargetWorkspace | null>(null);
   const [targetTab, setTargetTab] = useState("overview");
   const [targetBusy, setTargetBusy] = useState("");
+  const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
+  const [interviewDebriefs, setInterviewDebriefs] = useState<InterviewDebrief[]>([]);
   const [selectedTask, setSelectedTask] = useState<SearchTask | null>(null);
   const [interviewReports, setInterviewReports] = useState<InterviewReport[]>([]);
   const [preparationReports, setPreparationReports] = useState<PreparationReport[]>([]);
@@ -591,10 +644,14 @@ function App() {
   const [memoryKey, setMemoryKey] = useState("");
   const [memoryValue, setMemoryValue] = useState("");
   const [memoryNote, setMemoryNote] = useState("");
-  const [targetName, setTargetName] = useState("我的求职目标");
-  const [targetRoles, setTargetRoles] = useState("Java 后端,后端开发");
-  const [targetCities, setTargetCities] = useState("上海");
-  const [targetExclude, setTargetExclude] = useState("外包");
+  const [targetName, setTargetName] = useState("");
+  const [targetRoles, setTargetRoles] = useState("");
+  const [targetCities, setTargetCities] = useState("");
+  const [targetExclude, setTargetExclude] = useState("");
+  const [targetRoleAliases, setTargetRoleAliases] = useState("");
+  const [targetLocked, setTargetLocked] = useState("");
+  const [targetSuggested, setTargetSuggested] = useState("");
+  const [targetSearchMode, setTargetSearchMode] = useState<"strict" | "balanced" | "explore">("balanced");
   const [targetSalaryMin, setTargetSalaryMin] = useState("");
   const [targetSalaryMax, setTargetSalaryMax] = useState("");
   const [targetExperience, setTargetExperience] = useState("");
@@ -613,7 +670,7 @@ function App() {
   const [platformSearchUrl, setPlatformSearchUrl] = useState("");
 
   async function refresh() {
-    const [e, j, r, c, cp, ms, providers, rag, t, ir, pr, ar, mem, targets, companies, plans, browser, targetItems] = await Promise.all([
+    const [e, j, r, c, cp, ms, providers, rag, t, ir, pr, ar, mem, targets, companies, plans, browser, targetItems, runs, inbox, policies] = await Promise.all([
       api<{ items: EvidenceItem[] }>(withParams("/evidence", evidenceFilter)),
       api<{ items: JobPost[] }>(withParams("/jobs", jobFilter)),
       api<{ items: Resume[] }>("/resumes"),
@@ -632,6 +689,9 @@ function App() {
       api<SearchPlan[]>("/search-agent/plans"),
       api<{ items: BrowserTask[] }>("/browser/tasks"),
       api<{ items: TargetJob[] }>("/target-jobs"),
+      api<DailySearchRun[]>("/search-agent/daily-runs"),
+      api<ActionInboxItem[]>("/search-agent/action-inbox"),
+      api<AutomationPolicy[]>("/automation/policies"),
     ]);
     setEvidence(e.items);
     setCredibilityDrafts(Object.fromEntries(e.items.map((item) => [item.id, item.credibility_user == null ? "" : String(item.credibility_user)])));
@@ -659,6 +719,28 @@ function App() {
     setSearchPlans(plans);
     setBrowserTasks(browser.items);
     setTargetJobs(targetItems.items);
+    setDailyRuns(runs);
+    setActionInbox(inbox);
+    setAutomationPolicies(policies);
+    if (!activeDirectionId && targets[0]) {
+      const first = targets[0];
+      setActiveDirectionId(first.id); setTargetName(first.name); setTargetRoles(first.roles.join(", "));
+      setTargetCities(first.cities.join(", ")); setTargetExclude(first.exclude_keywords.join(", "));
+      setTargetRoleAliases(first.role_aliases.join(", ")); setTargetLocked(first.locked_keywords.join(", "));
+      setTargetSuggested(first.suggested_keywords.join(", ")); setTargetSearchMode(first.search_mode);
+    }
+    const directionId = activeDirectionId || targets[0]?.id;
+    if (directionId) {
+      const [recommendationResult, previewResult] = await Promise.all([
+        api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(directionId)}&review_status=inbox`),
+        api<SearchTermPreview>(`/search-agent/targets/${directionId}/search-preview`),
+      ]);
+      setRecommendations(recommendationResult.items);
+      setLearnedFeedbackCount(recommendationResult.learned_feedback_count);
+      setSearchTermPreview(previewResult);
+    } else {
+      setRecommendations([]); setLearnedFeedbackCount(0); setSearchTermPreview(null);
+    }
     const nextTargetId = activeTargetId && targetItems.items.some((item) => item.id === activeTargetId)
       ? activeTargetId : targetItems.items[0]?.id || "";
     if (nextTargetId !== activeTargetId) setActiveTargetId(nextTargetId);
@@ -681,7 +763,7 @@ function App() {
   useEffect(() => {
     const syncViewFromHash = () => {
       const nextView = window.location.hash.replace("#", "") as AppView;
-      if (["home", "search", "targets", "resume", "prepare", "apply", "library", "settings"].includes(nextView)) {
+      if (["home", "search", "directions", "targets", "resume", "prepare", "apply", "library", "settings"].includes(nextView)) {
         setActiveView(nextView);
       }
     };
@@ -694,6 +776,17 @@ function App() {
       loadTargetWorkspace(activeTargetId).catch((err) => setError(String(err)));
     }
   }, [activeView, activeTargetId]);
+
+  useEffect(() => {
+    if (!("Notification" in window) || Notification.permission !== "granted") return;
+    if (window.localStorage.getItem("local-job-notifications") !== "enabled") return;
+    const urgent = actionInbox.find(item => item.kind === "browser_action");
+    if (!urgent) return;
+    const lastId = window.localStorage.getItem("local-job-last-notification");
+    if (lastId === urgent.id) return;
+    new Notification("求职值班台需要你确认", { body: urgent.title });
+    window.localStorage.setItem("local-job-last-notification", urgent.id);
+  }, [actionInbox]);
 
   const latestEvidence = useMemo(() => evidence[0], [evidence]);
 
@@ -1127,8 +1220,11 @@ function App() {
 
   async function createSearchTarget() {
     setError("");
-    await api<JobSearchTarget>("/search-agent/targets", {
-      method: "POST",
+    setDirectionBusy("save");
+    const path = activeDirectionId ? `/search-agent/targets/${activeDirectionId}` : "/search-agent/targets";
+    try {
+      const saved = await api<JobSearchTarget>(path, {
+      method: activeDirectionId ? "PUT" : "POST",
       body: JSON.stringify({
         name: targetName, roles: splitValues(targetRoles), cities: splitValues(targetCities),
         salary_min_k: targetSalaryMin ? Number(targetSalaryMin) : null,
@@ -1136,11 +1232,90 @@ function App() {
         experience: targetExperience || null, education: targetEducation || null,
         candidate_type: targetCandidateType || null, job_type: targetJobType || null,
         include_keywords: [], exclude_keywords: splitValues(targetExclude),
+        role_aliases: splitValues(targetRoleAliases), locked_keywords: splitValues(targetLocked),
+        suggested_keywords: splitValues(targetSuggested), search_mode: targetSearchMode,
         industries: splitValues(targetIndustries), company_sizes: splitValues(targetCompanySizes),
         work_modes: splitValues(targetWorkModes), enabled: true,
       }),
-    });
-    await refresh();
+      });
+      setActiveDirectionId(saved.id);
+      await refresh();
+    } finally {
+      setDirectionBusy("");
+    }
+  }
+
+  function selectDirection(targetId: string) {
+    const target = searchTargets.find(item => item.id === targetId);
+    if (!target) return;
+    setActiveDirectionId(target.id);
+    setTargetName(target.name); setTargetRoles(target.roles.join(", ")); setTargetCities(target.cities.join(", "));
+    setTargetExclude(target.exclude_keywords.join(", ")); setTargetRoleAliases(target.role_aliases.join(", "));
+    setTargetLocked(target.locked_keywords.join(", ")); setTargetSuggested(target.suggested_keywords.join(", "));
+    setTargetSearchMode(target.search_mode); setTargetSalaryMin(target.salary_min_k == null ? "" : String(target.salary_min_k));
+    setTargetSalaryMax(target.salary_max_k == null ? "" : String(target.salary_max_k));
+    setDirectionSuggestions([]);
+    Promise.all([
+      api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(targetId)}&review_status=inbox`),
+      api<SearchTermPreview>(`/search-agent/targets/${targetId}/search-preview`),
+    ]).then(([result, preview]) => { setRecommendations(result.items); setLearnedFeedbackCount(result.learned_feedback_count); setSearchTermPreview(preview); }).catch(err => setError(String(err)));
+  }
+
+  function newDirection() {
+    setActiveDirectionId(""); setTargetName("新的求职方向"); setTargetRoles(""); setTargetCities("");
+    setTargetExclude(""); setTargetRoleAliases(""); setTargetLocked(""); setTargetSuggested("");
+    setTargetSearchMode("balanced"); setDirectionSuggestions([]); setSearchTermPreview(null);
+  }
+
+  async function suggestSearchDirections() {
+    if (!selectedResume) return;
+    setDirectionBusy("suggest"); setError("");
+    try {
+      const result = await api<{ items: DirectionSuggestion[] }>("/search-agent/direction-suggestions", {
+        method: "POST", body: JSON.stringify({ resume_id: selectedResume, target_id: activeDirectionId || null }),
+      });
+      setDirectionSuggestions(result.items);
+    } finally { setDirectionBusy(""); }
+  }
+
+  function acceptDirectionSuggestion(item: DirectionSuggestion) {
+    if (item.kind === "role") setTargetRoleAliases(splitValues(`${targetRoleAliases},${item.value}`).filter((value, index, all) => all.indexOf(value) === index).join(", "));
+    else setTargetSuggested(splitValues(`${targetSuggested},${item.value}`).filter((value, index, all) => all.indexOf(value) === index).join(", "));
+    setDirectionSuggestions(items => items.filter(candidate => candidate !== item));
+  }
+
+  async function startDailySearch(targetId: string) {
+    setDailyRunBusy(true); setError("");
+    try {
+      await api<DailySearchRun>("/search-agent/daily-runs", {
+        method: "POST", body: JSON.stringify({ target_id: targetId, include_public_search: true, search_base_url: searchBaseUrl || null }),
+      });
+      window.setTimeout(() => refresh().catch(err => setError(String(err))), 1200);
+      await refresh();
+    } finally { setDailyRunBusy(false); }
+  }
+
+  async function saveAutomationPolicy(payload: { enabled: boolean; run_time_local: string; include_public_search: boolean; include_platform_search: boolean }) {
+    if (!activeDirectionId) return;
+    setDirectionBusy("automation"); setError("");
+    try {
+      await api<AutomationPolicy>(`/automation/policies/${activeDirectionId}`, {
+        method: "PUT", body: JSON.stringify({
+          ...payload, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai",
+          platform_connectors: ["boss_browser", "liepin_browser", "zhaopin_browser"],
+          search_base_url: searchBaseUrl || null,
+        }),
+      });
+      await refresh();
+    } finally { setDirectionBusy(""); }
+  }
+
+  async function requestLocalNotifications() {
+    if (!("Notification" in window)) throw new Error("当前浏览器不支持本机通知");
+    const permission = await Notification.requestPermission();
+    if (permission === "granted") window.localStorage.setItem("local-job-notifications", "enabled");
+    else window.localStorage.removeItem("local-job-notifications");
+    return permission;
   }
 
   async function createTargetCompany() {
@@ -1179,10 +1354,10 @@ function App() {
     window.setTimeout(() => refresh().catch((err) => setError(String(err))), 1200);
   }
 
-  async function updateJobReview(jobId: string, reviewStatus: "inbox" | "ignored") {
+  async function updateJobReview(jobId: string, reviewStatus: "inbox" | "ignored", reason?: string) {
     setError("");
     await api<JobPost>(`/jobs/${jobId}/review`, {
-      method: "PATCH", body: JSON.stringify({ review_status: reviewStatus }),
+      method: "PATCH", body: JSON.stringify({ review_status: reviewStatus, reason: reason || null, target_id: activeDirectionId || searchTargets[0]?.id || null }),
     });
     await refresh();
   }
@@ -1321,18 +1496,26 @@ function App() {
     setError("");
     setActiveTargetId(targetId);
     setTargetTab(tab);
-    const workspace = await api<TargetWorkspace>(`/target-jobs/${targetId}/workspace`);
+    const [workspace, practice, debriefs] = await Promise.all([
+      api<TargetWorkspace>(`/target-jobs/${targetId}/workspace`),
+      api<PracticeItem[]>(`/target-jobs/${targetId}/practice`),
+      api<InterviewDebrief[]>(`/target-jobs/${targetId}/debriefs`),
+    ]);
     setTargetWorkspace(workspace);
+    setPracticeItems(practice);
+    setInterviewDebriefs(debriefs);
   }
 
   async function addJobToTargets(jobId: string) {
     setError("");
-    const target = await api<TargetJob>("/target-jobs", {
+    const workspace = await api<TargetWorkspace>("/target-jobs/campaigns", {
       method: "POST",
-      body: JSON.stringify({ job_post_id: jobId, resume_id: selectedResume || null, status: "considering" }),
+      body: JSON.stringify({ job_post_id: jobId, resume_id: selectedResume || null, collect_interviews: true }),
     });
     await refresh();
-    await loadTargetWorkspace(target.id, "overview");
+    setTargetWorkspace(workspace);
+    setActiveTargetId(workspace.target_job.id);
+    setTargetTab("overview");
     navigate("targets");
   }
 
@@ -1395,6 +1578,37 @@ function App() {
     }
   }
 
+  async function generateActivePractice() {
+    if (!activeTargetId) return;
+    setTargetBusy("practice"); setError("");
+    try {
+      setPracticeItems(await api<PracticeItem[]>(`/target-jobs/${activeTargetId}/practice/generate`, { method: "POST" }));
+      await loadTargetWorkspace(activeTargetId, "practice");
+    } finally { setTargetBusy(""); }
+  }
+
+  async function updateActivePractice(itemId: string, payload: { user_answer?: string; status?: string }) {
+    if (!activeTargetId) return;
+    const updated = await api<PracticeItem>(`/target-jobs/${activeTargetId}/practice/${itemId}`, {
+      method: "PATCH", body: JSON.stringify(payload),
+    });
+    setPracticeItems(items => items.map(item => item.id === updated.id ? updated : item));
+    const workspace = await api<TargetWorkspace>(`/target-jobs/${activeTargetId}/workspace`);
+    setTargetWorkspace(workspace);
+  }
+
+  async function saveActiveDebrief(payload: Record<string, unknown>) {
+    if (!activeTargetId) return;
+    setTargetBusy("debrief"); setError("");
+    try {
+      await api<InterviewDebrief>(`/target-jobs/${activeTargetId}/debriefs`, {
+        method: "POST", body: JSON.stringify(payload),
+      });
+      await refresh();
+      await loadTargetWorkspace(activeTargetId, "practice");
+    } finally { setTargetBusy(""); }
+  }
+
   async function deleteEvidenceItem(evidenceId: string) {
     setError("");
     if (!window.confirm("Delete this evidence and derived records?")) {
@@ -1407,9 +1621,10 @@ function App() {
   const waitingBrowserCount = browserTasks.filter((task) => task.status === "waiting_user").length;
   const selectedProviderPreset = providerPresets.find((item) => item.id === modelSettingsDraft?.provider);
   const viewMeta: Record<AppView, { eyebrow: string; title: string; description: string }> = {
-    home: { eyebrow: "求职档案", title: "概览", description: "今天最值得推进的一步。" },
-    search: { eyebrow: "岗位发现", title: "找岗位", description: "定义目标、选择渠道，让岗位和来源一起进入本地档案。" },
-    targets: { eyebrow: "岗位作战室", title: "目标岗位", description: "围绕具体岗位串联匹配、面经、准备和进度。" },
+    home: { eyebrow: "求职值班台", title: "今天", description: "只处理真正需要你决定的事情。" },
+    search: { eyebrow: "岗位推荐", title: "岗位推荐", description: "系统负责寻找和整理，你只判断是否感兴趣。" },
+    directions: { eyebrow: "我的求职设置", title: "求职方向", description: "控制核心岗位词、扩展范围和排除条件。" },
+    targets: { eyebrow: "岗位作战室", title: "重点岗位", description: "围绕具体岗位串联匹配、面经、准备和进度。" },
     resume: { eyebrow: "我的资料", title: "简历匹配", description: "只用真实、可确认的经历判断匹配与差距。" },
     prepare: { eyebrow: "准备工具", title: "面试准备", description: "从岗位、面经和本地证据中整理准备重点。" },
     apply: { eyebrow: "求职进度", title: "投递跟进", description: "准备材料，记录节点，把下一次行动留在时间线上。" },
@@ -1424,7 +1639,7 @@ function App() {
 
   return (
     <AppShell activeView={activeView} onNavigate={navigate} counts={{ jobs: jobs.length, applications: applications.length, waitingBrowser: waitingBrowserCount }}>
-      {activeView !== "targets" && activeView !== "search" && <header className="page-header">
+      {activeView !== "home" && activeView !== "targets" && activeView !== "search" && activeView !== "directions" && <header className="page-header">
         <div><span className="eyebrow">{viewMeta[activeView].eyebrow}</span><h1>{viewMeta[activeView].title}</h1><p>{viewMeta[activeView].description}</p></div>
         <button className="refresh-button" onClick={() => refresh().catch((err) => setError(String(err)))}>同步本地数据</button>
       </header>}
@@ -1433,11 +1648,44 @@ function App() {
 
       {activeView === "home" && (
         <DashboardPage
-          counts={{ targets: targetJobs.length, jobs: jobs.length, resumes: resumes.length, applications: applications.length, evidence: evidence.length, waitingBrowser: waitingBrowserCount }}
-          recentJobs={jobs.slice(0, 5).map((job) => ({ id: job.id, title: job.title, company: job.company_name_raw, city: job.city, status: job.status }))}
+          counts={{ directions: searchTargets.length, candidates: jobs.filter(job => job.review_status === "inbox").length, targets: targetJobs.length, applications: applications.length, waitingBrowser: waitingBrowserCount }}
+          directions={searchTargets}
+          actions={actionInbox}
+          runs={dailyRuns}
+          recentJobs={jobs.filter(job => job.review_status === "inbox").slice(0, 5).map((job) => ({ id: job.id, title: job.title, company: job.company_name_raw, city: job.city }))}
+          busy={dailyRunBusy}
           onNavigate={navigate}
+          onStart={(id) => startDailySearch(id).catch(err => setError(String(err)))}
+          onResumeTask={(id) => resumeBrowserTask(id).catch(err => setError(String(err)))}
         />
       )}
+
+      {activeView === "directions" && <DirectionsPage
+        directions={searchTargets}
+        resumes={resumes}
+        activeId={activeDirectionId}
+        selectedResumeId={selectedResume}
+        draft={{ name: targetName, roles: targetRoles, cities: targetCities, locked: targetLocked, exclude: targetExclude, aliases: targetRoleAliases, suggested: targetSuggested, searchMode: targetSearchMode }}
+        suggestions={directionSuggestions}
+        preview={searchTermPreview}
+        automation={automationPolicies.find(item => item.target_id === activeDirectionId) || null}
+        busy={directionBusy || (dailyRunBusy ? "run" : "")}
+        onSelect={selectDirection}
+        onNew={newDirection}
+        onResume={setSelectedResume}
+        onDraft={(field, value) => {
+          const setters: Record<string, (next: any) => void> = { name: setTargetName, roles: setTargetRoles, cities: setTargetCities, locked: setTargetLocked, exclude: setTargetExclude, aliases: setTargetRoleAliases, suggested: setTargetSuggested, searchMode: setTargetSearchMode };
+          setters[field]?.(value);
+        }}
+        onSuggest={() => suggestSearchDirections().catch(err => setError(String(err)))}
+        onAccept={acceptDirectionSuggestion}
+        onDismiss={(item) => setDirectionSuggestions(items => items.filter(candidate => candidate !== item))}
+        onSave={() => createSearchTarget().catch(err => setError(String(err)))}
+        onStart={() => activeDirectionId && startDailySearch(activeDirectionId).then(() => navigate("search")).catch(err => setError(String(err)))}
+        onSaveAutomation={(payload) => saveAutomationPolicy(payload).catch(err => setError(String(err)))}
+        onRequestNotifications={() => requestLocalNotifications().catch(err => setError(String(err)))}
+        onNavigateResume={() => navigate("resume")}
+      />}
 
       {activeView === "targets" && <TargetJobsPage
         targets={targetJobs}
@@ -1454,6 +1702,11 @@ function App() {
         onSearchInterviews={() => searchActiveTargetInterviews().catch((err) => setError(String(err)))}
         onRefreshEvidence={() => refreshActiveTargetEvidence().catch((err) => setError(String(err)))}
         onPrepare={() => prepareActiveTarget().catch((err) => setError(String(err)))}
+        practiceItems={practiceItems}
+        debriefs={interviewDebriefs}
+        onGeneratePractice={() => generateActivePractice().catch((err) => setError(String(err)))}
+        onUpdatePractice={(id, payload) => updateActivePractice(id, payload).catch((err) => setError(String(err)))}
+        onSaveDebrief={(payload) => saveActiveDebrief(payload).catch((err) => setError(String(err)))}
         onNavigateSearch={() => navigate("search")}
         onNavigateProgress={() => navigate("apply")}
         browserTasks={browserTasks}
@@ -1616,33 +1869,21 @@ function App() {
 
       {activeView === "search" && searchMode !== "import" && <JobDiscoveryPage
         jobs={jobs}
+        recommendations={recommendations}
+        learnedFeedbackCount={learnedFeedbackCount}
         targetJobs={targetJobs}
         targets={searchTargets}
-        companies={targetCompanies}
         plans={searchPlans}
         browserTasks={browserTasks}
         pairing={browserPairing}
-        draft={{ name: targetName, roles: targetRoles, cities: targetCities, exclude: targetExclude, salaryMin: targetSalaryMin, salaryMax: targetSalaryMax, experience: targetExperience, education: targetEducation, industries: targetIndustries, workModes: targetWorkModes }}
-        onDraft={(field, value) => {
-          const setters: Record<string, (next: string) => void> = { name: setTargetName, roles: setTargetRoles, cities: setTargetCities, exclude: setTargetExclude, salaryMin: setTargetSalaryMin, salaryMax: setTargetSalaryMax, experience: setTargetExperience, education: setTargetEducation, industries: setTargetIndustries, workModes: setTargetWorkModes };
-          setters[field]?.(value);
-        }}
-        source={{ platformConnector: platformMode ? platformConnector : "", platformSearchUrl, searchBaseUrl }}
-        onSource={(field, value) => { if (field === "platformConnector") { setPlatformConnector(value || "boss_browser"); setPlatformMode(value ? (platformSearchUrl ? "search_url" : "condition_form") : ""); } else if (field === "platformSearchUrl") { setPlatformSearchUrl(value); setPlatformMode(value ? "search_url" : "condition_form"); } else setSearchBaseUrl(value); }}
-        companyDraft={{ name: companyName, officialUrl: companyOfficialUrl, careerUrl: companyCareerUrl }}
-        onCompanyDraft={(field, value) => {
-          const setters: Record<string, (next: string) => void> = { name: setCompanyName, officialUrl: setCompanyOfficialUrl, careerUrl: setCompanyCareerUrl };
-          setters[field]?.(value);
-        }}
-        onSaveTarget={createSearchTarget}
-        onAddCompany={createTargetCompany}
-        onBuildPlan={createSearchPlan}
-        onRunPlan={executeSearchPlan}
+        busy={dailyRunBusy}
+        onStartDaily={startDailySearch}
         onPair={createBrowserPairing}
         onResumeTask={resumeBrowserTask}
         onReview={updateJobReview}
         onTarget={addJobToTargets}
         onVersions={loadJobVersions}
+        onDirections={() => navigate("directions")}
         onAdvancedImport={() => setSearchMode("import")}
       />}
 

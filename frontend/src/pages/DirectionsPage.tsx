@@ -1,0 +1,162 @@
+import React, { useEffect, useState } from "react";
+
+type Direction = {
+  id: string; name: string; roles: string[]; cities: string[]; role_aliases: string[];
+  locked_keywords: string[]; suggested_keywords: string[]; exclude_keywords: string[];
+  search_mode: "strict" | "balanced" | "explore"; enabled: boolean;
+};
+
+type Suggestion = {
+  value: string; kind: "role" | "keyword"; source: "resume" | "market" | "existing_target";
+  reason: string; confidence: number;
+};
+
+type Props = {
+  directions: Direction[];
+  resumes: { id: string; name: string }[];
+  activeId: string;
+  selectedResumeId: string;
+  draft: Record<string, string>;
+  suggestions: Suggestion[];
+  preview: { queries: string[]; exclude_keywords: string[]; search_mode: string } | null;
+  automation: { enabled: boolean; run_time_local: string; include_public_search: boolean; include_platform_search: boolean; last_run_at?: string | null; next_run_at?: string | null; last_status?: string | null; last_error?: string | null; updated_at?: string } | null;
+  busy: string;
+  onSelect: (id: string) => void;
+  onNew: () => void;
+  onResume: (id: string) => void;
+  onDraft: (field: string, value: string) => void;
+  onSuggest: () => void;
+  onAccept: (item: Suggestion) => void;
+  onDismiss: (item: Suggestion) => void;
+  onSave: () => void;
+  onStart: () => void;
+  onSaveAutomation: (payload: { enabled: boolean; run_time_local: string; include_public_search: boolean; include_platform_search: boolean }) => void;
+  onRequestNotifications: () => void;
+  onNavigateResume: () => void;
+};
+
+const modeCopy = {
+  strict: ["严格搜索", "只使用你确认的核心岗位词。"],
+  balanced: ["平衡搜索", "使用核心岗位词和你接受的岗位别名。"],
+  explore: ["探索搜索", "额外尝试系统建议的相邻岗位和技能词。"],
+} as const;
+
+export function DirectionsPage(props: Props) {
+  const [duty, setDuty] = useState({ enabled: false, run_time_local: "09:00", include_public_search: true, include_platform_search: true });
+  useEffect(() => {
+    setDuty(props.automation ? {
+      enabled: props.automation.enabled, run_time_local: props.automation.run_time_local,
+      include_public_search: props.automation.include_public_search,
+      include_platform_search: props.automation.include_platform_search,
+    } : { enabled: false, run_time_local: "09:00", include_public_search: true, include_platform_search: true });
+  }, [props.activeId, props.automation?.updated_at]);
+  const csv = (value: string) => value.split(/[,，\n]/).map(item => item.trim()).filter(Boolean);
+  const sourceCopy = { resume: "来自简历", market: "来自岗位市场", existing_target: "已有方向" };
+
+  return (
+    <div className="directions-page page-enter">
+      <header className="direction-hero">
+        <div>
+          <span className="eyebrow">你决定方向，系统负责找</span>
+          <h1>这次想找什么工作？</h1>
+          <p>核心岗位词不会被系统擅自修改。系统只会提出别名和扩展建议，你可以随时接受、删除或改回严格搜索。</p>
+        </div>
+        <div className="direction-hero-actions">
+          <button className="secondary-button" onClick={props.onNew}>新增方向</button>
+          <button onClick={props.onStart} disabled={!props.activeId || props.busy === "run"}>{props.busy === "run" ? "正在安排…" : "开始找岗"}</button>
+        </div>
+      </header>
+
+      <div className="direction-layout">
+        <aside className="direction-list">
+          <span className="list-label">我的方向</span>
+          {props.directions.map(item => (
+            <button key={item.id} className={props.activeId === item.id ? "active" : ""} onClick={() => props.onSelect(item.id)}>
+              <strong>{item.name}</strong>
+              <small>{item.roles.join(" · ")}</small>
+              <span>{item.enabled ? "值守中" : "已暂停"}</span>
+            </button>
+          ))}
+          {!props.directions.length && <div className="direction-empty"><strong>还没有求职方向</strong><p>可以先导入简历，让系统给出候选方向，也可以直接填写。</p></div>}
+        </aside>
+
+        <main className="direction-editor">
+          <section className="direction-block core-direction-block">
+            <div className="direction-block-head"><div><span>由你锁定</span><h2>核心方向</h2></div><span className="control-seal">用户控制</span></div>
+            <div className="direction-fields">
+              <label>方向名称<input value={props.draft.name || ""} onChange={event => props.onDraft("name", event.target.value)} placeholder="例如：上海 Java 后端" /></label>
+              <label>核心岗位词<input value={props.draft.roles || ""} onChange={event => props.onDraft("roles", event.target.value)} placeholder="Java 后端，后端开发工程师" /><small>这是搜索边界，至少填写一个。用逗号分隔。</small></label>
+              <label>城市<input value={props.draft.cities || ""} onChange={event => props.onDraft("cities", event.target.value)} placeholder="上海，杭州" /></label>
+              <label>必须包含<input value={props.draft.locked || ""} onChange={event => props.onDraft("locked", event.target.value)} placeholder="Java，Spring Boot" /></label>
+              <label>排除关键词<input value={props.draft.exclude || ""} onChange={event => props.onDraft("exclude", event.target.value)} placeholder="外包，销售，保险" /></label>
+            </div>
+            <div className="locked-preview">
+              <span>本轮核心词</span>
+              <div>{csv(props.draft.roles || "").map(item => <mark key={item}>{item}<small>锁定</small></mark>)}</div>
+            </div>
+          </section>
+
+          <section className="direction-block">
+            <div className="direction-block-head"><div><span>可随时调整</span><h2>搜索扩展</h2></div></div>
+            <label className="wide-label">已接受的岗位别名<input value={props.draft.aliases || ""} onChange={event => props.onDraft("aliases", event.target.value)} placeholder="大模型应用开发，服务端开发" /></label>
+            <label className="wide-label">探索关键词<input value={props.draft.suggested || ""} onChange={event => props.onDraft("suggested", event.target.value)} placeholder="RAG，Agent，LLM" /></label>
+            <div className="search-mode-grid">
+              {(Object.keys(modeCopy) as Array<keyof typeof modeCopy>).map(mode => (
+                <button key={mode} className={props.draft.searchMode === mode ? "active" : ""} onClick={() => props.onDraft("searchMode", mode)}>
+                  <strong>{modeCopy[mode][0]}</strong><small>{modeCopy[mode][1]}</small>
+                </button>
+              ))}
+            </div>
+            {props.preview && <details className="search-preview" open>
+              <summary>查看系统实际会搜索什么</summary>
+              <div>{props.preview.queries.slice(0, 12).map(query => <code key={query}>{query}</code>)}</div>
+              {props.preview.exclude_keywords.length > 0 && <p>结果整理时排除：{props.preview.exclude_keywords.join("、")}</p>}
+              <small>这里显示上次保存后的搜索边界；修改后保存即可更新。</small>
+            </details>}
+          </section>
+
+          <section className="direction-block automation-block">
+            <div className="direction-block-head">
+              <div><span>程序打开时在本机执行</span><h2>每日值班</h2></div>
+              <label className="duty-switch"><input type="checkbox" checked={duty.enabled} onChange={event => setDuty({ ...duty, enabled: event.target.checked })} /><span>{duty.enabled ? "已开启" : "未开启"}</span></label>
+            </div>
+            <div className="duty-grid">
+              <label>每天几点检查<input type="time" value={duty.run_time_local} onChange={event => setDuty({ ...duty, run_time_local: event.target.value })} /></label>
+              <label className="check-row"><input type="checkbox" checked={duty.include_public_search} onChange={event => setDuty({ ...duty, include_public_search: event.target.checked })} />公开网页与企业招聘官网</label>
+              <label className="check-row"><input type="checkbox" checked={duty.include_platform_search} onChange={event => setDuty({ ...duty, include_platform_search: event.target.checked })} />BOSS、猎聘、智联浏览器任务</label>
+            </div>
+            <div className="duty-foot">
+              <div><strong>{props.automation?.next_run_at ? `下次：${new Date(props.automation.next_run_at).toLocaleString()}` : "保存后开始值班"}</strong><small>{props.automation?.last_error ? `上次失败：${props.automation.last_error}` : "关闭本地后端后定时任务会暂停；重新打开后继续。"}</small></div>
+              <div><button className="secondary-button" onClick={props.onRequestNotifications}>允许本机提醒</button><button onClick={() => props.onSaveAutomation(duty)} disabled={!props.activeId || props.busy === "automation"}>{props.busy === "automation" ? "保存中…" : "保存值班安排"}</button></div>
+            </div>
+            <p className="local-duty-note">提醒通过浏览器的本机通知显示，需你主动授权；没有第三方服务器，也不会把通知内容发到外部。</p>
+          </section>
+
+          <section className="direction-block suggestion-block">
+            <div className="direction-block-head">
+              <div><span>系统只建议，不替你决定</span><h2>从简历和岗位市场找更多表达</h2></div>
+              <div className="suggestion-actions">
+                <select value={props.selectedResumeId} onChange={event => props.onResume(event.target.value)}>
+                  <option value="">选择一份简历</option>
+                  {props.resumes.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select>
+                {props.resumes.length ? <button className="secondary-button" onClick={props.onSuggest} disabled={!props.selectedResumeId || props.busy === "suggest"}>{props.busy === "suggest" ? "分析中…" : "生成建议"}</button> : <button className="secondary-button" onClick={props.onNavigateResume}>先导入简历</button>}
+              </div>
+            </div>
+            <div className="suggestion-list">
+              {props.suggestions.map(item => (
+                <article key={`${item.kind}-${item.value}`}>
+                  <div><span>{sourceCopy[item.source]}</span><h3>{item.value}</h3><p>{item.reason}</p></div>
+                  <div><button onClick={() => props.onAccept(item)}>加入</button><button className="text-button" onClick={() => props.onDismiss(item)}>忽略</button></div>
+                </article>
+              ))}
+              {!props.suggestions.length && <div className="suggestion-empty">选择简历后生成建议。没有 AI Key 也可以使用本地规则完成初步推荐。</div>}
+            </div>
+          </section>
+
+          <footer className="direction-savebar"><p>系统实际使用的搜索词始终可以在每次运行详情中查看。</p><button onClick={props.onSave} disabled={!csv(props.draft.roles || "").length || props.busy === "save"}>{props.busy === "save" ? "正在保存…" : "保存求职方向"}</button></footer>
+        </main>
+      </div>
+    </div>
+  );
+}
