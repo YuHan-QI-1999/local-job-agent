@@ -83,6 +83,22 @@ def create_application(payload: ApplicationCreateRequest) -> ApplicationResponse
     if payload.resume_id:
         get_resume(payload.resume_id)
     status = validate_status(payload.status)
+    conn = get_connection()
+    try:
+        existing = conn.execute(
+            "SELECT id FROM applications WHERE job_post_id=? ORDER BY updated_at DESC LIMIT 1",
+            (payload.job_post_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if existing:
+        current = get_application(existing["id"])
+        updates = ApplicationUpdateRequest(
+            resume_id=payload.resume_id or current.resume_id,
+            status=current.status,
+            notes=payload.notes if payload.notes is not None else current.notes,
+        )
+        return update_application(current.id, updates)
     now = utc_now()
     app_id = f"app_{short_hash(payload.job_post_id + (payload.resume_id or '') + now)}"
     conn = get_connection()
@@ -100,6 +116,7 @@ def create_application(payload: ApplicationCreateRequest) -> ApplicationResponse
         conn.close()
     application = get_application(app_id)
     seed_default_application_events(application.id, job.source_url)
+    sync_target_status(application.job_post_id, application.status)
     return get_application(app_id)
 
 
@@ -124,7 +141,27 @@ def update_application(application_id: str, payload: ApplicationUpdateRequest) -
         conn.commit()
     finally:
         conn.close()
+    sync_target_status(current.job_post_id, status)
     return get_application(application_id)
+
+
+def sync_target_status(job_post_id: str, application_status: str) -> None:
+    mapped = {
+        "draft": "preparing", "ready": "ready", "applied": "applied",
+        "written_test": "interviewing", "interview": "interviewing",
+        "offer": "offer", "rejected": "rejected", "withdrawn": "archived",
+    }.get(application_status)
+    if not mapped:
+        return
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE target_jobs SET status=?, updated_at=? WHERE job_post_id=?",
+            (mapped, utc_now(), job_post_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def list_applications(limit: int = 100) -> list[ApplicationResponse]:

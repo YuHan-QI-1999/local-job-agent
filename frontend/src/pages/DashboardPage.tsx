@@ -3,18 +3,19 @@ import type { AppView } from "../components/AppShell";
 type Props = {
   counts: { directions: number; candidates: number; targets: number; applications: number; waitingBrowser: number };
   directions: { id: string; name: string; roles: string[]; search_mode: string }[];
-  actions: { id: string; kind: string; title: string; detail: string; action_label: string; action_view: string; related_id?: string | null }[];
+  activeDirectionId: string;
+  actions: { id: string; kind: string; title: string; detail: string; action_label: string; action_view: string; priority: number; related_id?: string | null }[];
   runs: { id: string; status: string; summary: string; created_at: string }[];
   recentJobs: { id: string; title: string; company?: string | null; city?: string | null }[];
   busy: boolean;
   onNavigate: (view: AppView) => void;
   onStart: (targetId: string) => void;
-  onResumeTask: (taskId: string) => void;
+  onOpenAction: (item: Props["actions"][number]) => void;
 };
 
 export function DashboardPage(props: Props) {
-  const primaryDirection = props.directions[0];
-  const mustHandle = props.actions.filter(item => item.kind === "browser_action");
+  const primaryDirection = props.directions.find(item => item.id === props.activeDirectionId) || props.directions[0];
+  const mustHandle = props.actions.filter(item => item.kind === "browser_action" || item.kind === "browser_ready" || item.kind === "automation_error");
   const latestRun = props.runs[0];
   const today = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date());
 
@@ -42,10 +43,10 @@ export function DashboardPage(props: Props) {
         <header><div><span className="eyebrow">只把必须的事交给你</span><h2>今日行动</h2></div>{props.actions.length > 0 && <span>{props.actions.length} 项</span>}</header>
         <div className="action-stack">
           {props.actions.map((item, index) => (
-            <article key={item.id} className={item.kind === "browser_action" ? "urgent" : ""}>
+            <article key={item.id} className={item.kind === "browser_action" || item.kind === "browser_ready" || item.kind === "automation_error" ? "urgent" : ""}>
               <span className="action-index">{String(index + 1).padStart(2, "0")}</span>
               <div><strong>{item.title}</strong><p>{item.detail}</p></div>
-              <button onClick={() => item.kind === "browser_action" && item.related_id ? props.onResumeTask(item.related_id) : props.onNavigate(item.action_view as AppView)}>{item.action_label}</button>
+              <button onClick={() => props.onOpenAction(item)}>{item.action_label}</button>
             </article>
           ))}
           {!props.actions.length && <div className="queue-clear"><span>✓</span><div><strong>暂时没有必须处理的事项</strong><p>你可以开始今天的搜索，或者去查看已经找到的岗位。</p></div><button className="secondary-button" onClick={() => props.onNavigate("search")}>查看岗位推荐</button></div>}

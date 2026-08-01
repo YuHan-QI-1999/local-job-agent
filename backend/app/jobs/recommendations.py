@@ -70,6 +70,38 @@ def _score_job(job, target, feedback: dict, related_ids: list[str]) -> JobRecomm
             score -= 5
             conflicts.append(f"地点“{job.city}”不在目标城市中")
 
+    salary_range = _salary_range_k(job.salary_text)
+    if salary_range and (target.salary_min_k is not None or target.salary_max_k is not None):
+        wanted_min = target.salary_min_k if target.salary_min_k is not None else 0
+        wanted_max = target.salary_max_k if target.salary_max_k is not None else float("inf")
+        if salary_range[1] < wanted_min or salary_range[0] > wanted_max:
+            score -= 4
+            conflicts.append(f"薪资“{job.salary_text}”与目标范围不重合")
+        else:
+            score += 1
+            reasons.append(f"薪资“{job.salary_text}”落在目标范围内")
+
+    if target.education and job.education:
+        candidate_level = _education_level(target.education)
+        required_level = _education_level(job.education)
+        if candidate_level is not None and required_level is not None:
+            if candidate_level < required_level:
+                score -= 5
+                conflicts.append(f"岗位学历要求{job.education}，高于你设置的{target.education}")
+            else:
+                score += 1
+                reasons.append(f"学历要求“{job.education}”符合设置")
+
+    wanted_experience = _experience_range(target.experience)
+    required_experience = _experience_range(job.experience)
+    if wanted_experience and required_experience:
+        if wanted_experience[1] < required_experience[0] or wanted_experience[0] > required_experience[1]:
+            score -= 4
+            conflicts.append(f"经验要求“{job.experience}”与设置的“{target.experience}”不重合")
+        else:
+            score += 1
+            reasons.append(f"经验要求“{job.experience}”符合设置")
+
     company_key = _normalize(job.company_name_raw or "")
     if company_key and company_key in feedback["blocked_companies"]:
         score -= 7
@@ -100,7 +132,7 @@ def _score_job(job, target, feedback: dict, related_ids: list[str]) -> JobRecomm
     )
     return JobRecommendationResponse(
         job=job, direction_id=target.id, direction_name=target.name,
-        relevance_level=level, reasons=reasons[:4], conflicts=conflicts[:4],
+        relevance_level=level, reasons=reasons[:6], conflicts=conflicts[:6],
         feedback_effects=effects[:3], freshness=freshness, duplicate=duplicate,
         rank_score=score,
     )
@@ -171,3 +203,47 @@ def _normalize(value: str) -> str:
 def _normalize_title(value: str) -> str:
     normalized = re.sub(r"(高级|资深|初级|专家|工程师|顾问|校招|社招)", "", value, flags=re.IGNORECASE)
     return _normalize(normalized)
+
+
+def _salary_range_k(value: str | None) -> tuple[float, float] | None:
+    if not value:
+        return None
+    normalized = value.lower().replace(" ", "")
+    match = re.search(r"(\d+(?:\.\d+)?)\s*[-~至]\s*(\d+(?:\.\d+)?)\s*k", normalized)
+    if match:
+        return float(match.group(1)), float(match.group(2))
+    match = re.search(r"(\d{4,6})\s*[-~至]\s*(\d{4,6})", normalized)
+    if match:
+        return float(match.group(1)) / 1000, float(match.group(2)) / 1000
+    return None
+
+
+def _education_level(value: str) -> int | None:
+    normalized = _normalize(value)
+    if "不限" in normalized:
+        return 0
+    for label, level in (("博士", 4), ("硕士", 3), ("本科", 2), ("大专", 1), ("专科", 1)):
+        if label in normalized:
+            return level
+    return None
+
+
+def _experience_range(value: str | None) -> tuple[int, int] | None:
+    if not value:
+        return None
+    normalized = value.replace(" ", "")
+    if "不限" in normalized:
+        return 0, 99
+    if "应届" in normalized or "无经验" in normalized:
+        return 0, 1
+    match = re.search(r"(\d+)\s*[-~至]\s*(\d+)\s*年", normalized)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    match = re.search(r"(\d+)\s*年(?:以上|及以上|\+)", normalized)
+    if match:
+        return int(match.group(1)), 99
+    match = re.search(r"(\d+)\s*年", normalized)
+    if match:
+        years = int(match.group(1))
+        return years, years
+    return None

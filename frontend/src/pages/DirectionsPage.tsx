@@ -74,7 +74,7 @@ export function DirectionsPage(props: Props) {
             <button key={item.id} className={props.activeId === item.id ? "active" : ""} onClick={() => props.onSelect(item.id)}>
               <strong>{item.name}</strong>
               <small>{item.roles.join(" · ")}</small>
-              <span>{item.enabled ? "值守中" : "已暂停"}</span>
+              <span>{item.enabled ? "方向已启用" : "方向已暂停"}</span>
             </button>
           ))}
           {!props.directions.length && <div className="direction-empty"><strong>还没有求职方向</strong><p>可以先导入简历，让系统给出候选方向，也可以直接填写。</p></div>}
@@ -88,6 +88,7 @@ export function DirectionsPage(props: Props) {
               <label>核心岗位词<input value={props.draft.roles || ""} onChange={event => props.onDraft("roles", event.target.value)} placeholder="Java 后端，后端开发工程师" /><small>这是搜索边界，至少填写一个。用逗号分隔。</small></label>
               <label>城市<input value={props.draft.cities || ""} onChange={event => props.onDraft("cities", event.target.value)} placeholder="上海，杭州" /></label>
               <label>必须包含<input value={props.draft.locked || ""} onChange={event => props.onDraft("locked", event.target.value)} placeholder="Java，Spring Boot" /></label>
+              <label>优先包含<input value={props.draft.include || ""} onChange={event => props.onDraft("include", event.target.value)} placeholder="微服务，支付系统" /></label>
               <label>排除关键词<input value={props.draft.exclude || ""} onChange={event => props.onDraft("exclude", event.target.value)} placeholder="外包，销售，保险" /></label>
             </div>
             <div className="locked-preview">
@@ -114,6 +115,22 @@ export function DirectionsPage(props: Props) {
               <small>这里显示上次保存后的搜索边界；修改后保存即可更新。</small>
             </details>}
           </section>
+
+          <details className="direction-constraints">
+            <summary><span><strong>更多筛选条件</strong><small>薪资、经验、学历、行业与工作方式</small></span><em>可选</em></summary>
+            <div className="constraint-grid">
+              <label>最低月薪（K）<input type="number" min="0" value={props.draft.salaryMin || ""} onChange={event => props.onDraft("salaryMin", event.target.value)} placeholder="20" /></label>
+              <label>最高月薪（K）<input type="number" min="0" value={props.draft.salaryMax || ""} onChange={event => props.onDraft("salaryMax", event.target.value)} placeholder="35" /></label>
+              <label>经验范围<input value={props.draft.experience || ""} onChange={event => props.onDraft("experience", event.target.value)} placeholder="例如：1-3年 / 应届" /></label>
+              <label>本人学历<select value={props.draft.education || ""} onChange={event => props.onDraft("education", event.target.value)}><option value="">不限制</option><option value="大专">大专</option><option value="本科">本科</option><option value="硕士">硕士</option><option value="博士">博士</option></select></label>
+              <label>候选人类型<select value={props.draft.candidateType || "社招"} onChange={event => props.onDraft("candidateType", event.target.value)}><option value="社招">社招</option><option value="校招">校招</option><option value="实习">实习</option><option value="">不限制</option></select></label>
+              <label>工作类型<select value={props.draft.jobType || "全职"} onChange={event => props.onDraft("jobType", event.target.value)}><option value="全职">全职</option><option value="兼职">兼职</option><option value="实习">实习</option><option value="">不限制</option></select></label>
+              <label>目标行业<input value={props.draft.industries || ""} onChange={event => props.onDraft("industries", event.target.value)} placeholder="互联网，金融科技" /></label>
+              <label>公司规模<input value={props.draft.companySizes || ""} onChange={event => props.onDraft("companySizes", event.target.value)} placeholder="100-499人，1000人以上" /></label>
+              <label>工作方式<input value={props.draft.workModes || ""} onChange={event => props.onDraft("workModes", event.target.value)} placeholder="现场，混合，远程" /></label>
+            </div>
+            <p>只有岗位原文中明确提供的信息才会参与判断；信息缺失不会被当成不匹配。</p>
+          </details>
 
           <section className="direction-block automation-block">
             <div className="direction-block-head">

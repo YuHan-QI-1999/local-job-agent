@@ -23,6 +23,7 @@ type Props = {
   learnedFeedbackCount: number;
   targetJobs: { job_post_id: string }[];
   targets: Direction[];
+  activeDirectionId: string;
   plans: Plan[];
   browserTasks: BrowserTask[];
   pairing: { token: string; server_url: string; expires_at: string } | null;
@@ -44,10 +45,11 @@ export function JobDiscoveryPage(props: Props) {
   const [mode, setMode] = useState<"inbox" | "all" | "ignored">("inbox");
   const [ignoring, setIgnoring] = useState("");
   const [working, setWorking] = useState("");
-  const direction = props.targets[0];
+  const direction = props.targets.find(item => item.id === props.activeDirectionId) || props.targets[0];
   const visible = useMemo(() => mode === "inbox" ? props.recommendations.map(item => item.job) : props.jobs.filter(job => mode === "all" || (job.review_status || "inbox") === mode), [props.jobs, props.recommendations, mode]);
   const recommendationByJob = useMemo(() => new Map(props.recommendations.map(item => [item.job.id, item])), [props.recommendations]);
   const waitingTasks = props.browserTasks.filter(task => task.status === "waiting_user");
+  const readyTasks = props.browserTasks.filter(task => task.status === "ready");
 
   const run = async (key: string, action: () => Promise<void>) => {
     setWorking(key);
@@ -63,7 +65,7 @@ export function JobDiscoveryPage(props: Props) {
         </div>
       </header>
 
-      {waitingTasks.length > 0 && <section className="human-action-strip"><div><span>{waitingTasks.length}</span><p><strong>已登录平台需要你确认</strong><small>登录、验证码和搜索条件必须由你在浏览器页面处理。</small></p></div><div>{waitingTasks.map(task => <button key={task.id} onClick={() => props.onResumeTask(task.id)}>{platformName(task.platform)}：我已处理，继续</button>)}</div></section>}
+      {(waitingTasks.length > 0 || readyTasks.length > 0) && <section className="human-action-strip"><div><span>{waitingTasks.length + readyTasks.length}</span><p><strong>{waitingTasks.length ? "已登录平台需要你确认" : "浏览器任务已经排好队"}</strong><small>{waitingTasks.length ? "在平台完成登录、验证码或搜索确认，然后从这里恢复。" : "打开对应招聘平台，再从本地扩展点击“执行下一个任务”。"}</small></p></div><div>{waitingTasks.map(task => <button key={task.id} onClick={() => props.onResumeTask(task.id)}>{platformName(task.platform)}：我已处理</button>)}{readyTasks.length > 0 && <button className="secondary-button" onClick={props.onPair}>{props.pairing ? "重新生成配对码" : "连接浏览器扩展"}</button>}</div></section>}
 
       <div className="recommendation-toolbar">
         <nav>{(["inbox", "all", "ignored"] as const).map(item => <button key={item} className={mode === item ? "active" : ""} onClick={() => setMode(item)}>{item === "inbox" ? `待判断 ${props.jobs.filter(job => (job.review_status || "inbox") === "inbox").length}` : item === "all" ? `全部 ${props.jobs.length}` : `暂不考虑 ${props.jobs.filter(job => job.review_status === "ignored").length}`}</button>)}</nav>

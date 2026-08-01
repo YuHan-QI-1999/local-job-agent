@@ -24,7 +24,7 @@ from app.db.session import get_connection
 from app.db.init_db import init_db
 from app.evidence.service import delete_evidence, get_evidence_item, get_evidence_text, import_fetch_result, import_text_evidence, list_evidence, update_evidence_credibility
 from app.evidence.structured_import import import_structured_evidence_file
-from app.applications.service import apply_resume_optimization, create_application, create_application_event, generate_application_materials, generate_browser_assist, generate_resume_export, generate_resume_optimization, list_application_events, update_application_event
+from app.applications.service import apply_resume_optimization, create_application, create_application_event, generate_application_materials, generate_browser_assist, generate_resume_export, generate_resume_optimization, list_application_events, update_application, update_application_event
 from app.interview.service import create_interview_report_from_evidence, list_interview_reports
 from app.jobs.service import list_job_versions, list_jobs, parse_evidence_as_job, update_job_review_status
 from app.jobs.recommendations import list_recommendations
@@ -32,7 +32,7 @@ from app.jobs.parser import parse_job_text
 from app.matching.service import analyze_match
 from app.memory.service import list_memory_items, update_memory_item, upsert_memory_item
 from app.preparation.service import create_preparation_report
-from app.schemas.applications import ApplicationCreateRequest, ApplicationEventCreateRequest, ApplicationEventUpdateRequest, ResumeOptimizationApplyRequest
+from app.schemas.applications import ApplicationCreateRequest, ApplicationEventCreateRequest, ApplicationEventUpdateRequest, ApplicationUpdateRequest, ResumeOptimizationApplyRequest
 from app.rag.answer import evidence_search_answer
 from app.rag.settings import ensure_default_rag_settings, rebuild_default_rag_index, update_rag_settings
 from app.resumes.service import delete_resume, get_resume, get_resume_version_diff, import_resume, list_resume_facts, list_resume_versions, upsert_resume_fact
@@ -48,7 +48,7 @@ from app.tasks.worker import run_worker_once
 from app.schemas.search_agent import DailySearchRunCreateRequest, DirectionSuggestionRequest, JobSearchTargetUpsert, SearchPlanCreateRequest, TargetCompanyUpsert
 from app.schemas.automation import AutomationPolicyUpsert
 from app.automation.service import run_due_automation_once, upsert_policy
-from app.search_agent.service import create_daily_search_run, create_plan, execute_plan, get_plan, preview_search_terms, suggest_directions, upsert_company, upsert_target
+from app.search_agent.service import create_daily_search_run, create_plan, execute_daily_search_run, execute_plan, get_daily_search_run, get_plan, list_action_inbox, preview_search_terms, suggest_directions, upsert_company, upsert_target
 from app.tasks.repository import SearchTaskRepository
 from app.connectors.http_safety import validate_public_http_url
 from app.connectors.web_job_search import WebJobSearchConnector
@@ -163,6 +163,35 @@ def test_daily_search_run_wraps_internal_plan_and_keeps_search_terms_visible() -
     assert all("微服务" not in query for query in public_queries)
 
 
+def test_browser_task_completion_closes_daily_run_and_ready_task_is_actionable() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="浏览器值守", roles=["Python 后端"]))
+    run = create_daily_search_run(DailySearchRunCreateRequest(
+        target_id=target.id, platform_connectors=["boss_browser"], include_public_search=False,
+    ))
+
+    execute_daily_search_run(run.id)
+    waiting = get_daily_search_run(run.id)
+    ready_actions = [item for item in list_action_inbox() if item.kind == "browser_ready"]
+
+    assert waiting.status == "waiting_user"
+    assert waiting.finished_at is None
+    assert len(ready_actions) == 1
+
+    pairing = create_pairing("daily run extension", 7)
+    pairing_id = authenticate_browser(pairing.token)
+    task = claim_next_task(pairing_id)
+    assert task is not None
+    complete_task(task.id, pairing_id, "completed", "done")
+
+    completed = get_daily_search_run(run.id)
+    assert completed.status == "completed"
+    assert completed.finished_at is not None
+    assert "已完成" in completed.summary
+
+
 def test_local_automation_runs_due_policy_and_schedules_the_next_day() -> None:
     if TEST_DATA_DIR.exists():
         shutil.rmtree(TEST_DATA_DIR)
@@ -242,6 +271,38 @@ def test_recommendations_explain_direction_freshness_duplicates_and_feedback() -
     assert any("公司不考虑" in effect for effect in recommendation.feedback_effects)
     assert recommendation.relevance_level == "conflict"
     assert result.learned_feedback_count == 1
+
+
+def test_recommendations_respect_salary_education_and_experience_settings() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(
+        name="可接受条件", roles=["Python 后端"], cities=["上海"],
+        salary_min_k=20, salary_max_k=35, education="本科", experience="1-3年",
+    ))
+    fitting = import_text_evidence(TextImportRequest(
+        title="条件符合", text="示例科技 Python 后端\n上海\n20-30K\n本科\n1-3年\n岗位要求：Python Redis",
+        source_type="manual_text", item_type="job_post",
+    ))
+    conflicting = import_text_evidence(TextImportRequest(
+        title="条件冲突", text="另一科技 Python 后端\n上海\n40-60K\n硕士\n5年以上\n岗位要求：Python Redis",
+        source_type="manual_text", item_type="job_post",
+    ))
+    fitting_job = parse_evidence_as_job(fitting.id)
+    conflicting_job = parse_evidence_as_job(conflicting.id)
+
+    result = list_recommendations(target.id)
+    fitting_item = next(item for item in result.items if item.job.id == fitting_job.id)
+    conflicting_item = next(item for item in result.items if item.job.id == conflicting_job.id)
+
+    assert any("薪资" in reason for reason in fitting_item.reasons)
+    assert any("学历" in reason for reason in fitting_item.reasons)
+    assert any("经验" in reason for reason in fitting_item.reasons)
+    assert any("薪资" in conflict for conflict in conflicting_item.conflicts)
+    assert any("学历" in conflict for conflict in conflicting_item.conflicts)
+    assert any("经验" in conflict for conflict in conflicting_item.conflicts)
+    assert fitting_item.rank_score > conflicting_item.rank_score
 
 
 def test_search_term_preview_respects_user_expansion_mode() -> None:
@@ -1870,6 +1931,42 @@ def test_application_events_track_manual_next_steps_and_reminders() -> None:
     assert reminder.due_at == "2026-08-01T20:00:00Z"
     assert updated.status == "done"
     assert reminder.id not in {item.id for item in open_items}
+
+
+def test_application_is_idempotent_syncs_target_stage_and_surfaces_reminders() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    evidence = import_text_evidence(TextImportRequest(
+        title="投递状态闭环",
+        text="示例科技 Python 后端工程师\n上海\n岗位要求：Python Redis",
+        source_type="manual_text", item_type="job_post",
+    ))
+    job = parse_evidence_as_job(evidence.id)
+    target = create_target_job(job.id, None, "considering", 0, None)
+
+    first = create_application(ApplicationCreateRequest(job_post_id=job.id, notes="首次记录"))
+    repeated = create_application(ApplicationCreateRequest(job_post_id=job.id, notes="补充备注"))
+    updated = update_application(first.id, ApplicationUpdateRequest(status="interview"))
+    reminder = create_application_event(
+        first.id,
+        ApplicationEventCreateRequest(event_type="interview", title="准备二面", due_at="2026-08-03T10:00:00+08:00"),
+    )
+
+    conn = get_connection()
+    try:
+        application_count = conn.execute(
+            "SELECT COUNT(*) AS count FROM applications WHERE job_post_id=?", (job.id,)
+        ).fetchone()["count"]
+    finally:
+        conn.close()
+
+    assert repeated.id == first.id
+    assert repeated.notes == "补充备注"
+    assert application_count == 1
+    assert updated.status == "interview"
+    assert get_workspace(target.id).target_job.status == "interviewing"
+    assert any(item.kind == "application_action" and item.related_id == first.id and reminder.title in item.title for item in list_action_inbox())
 
 
 def test_browser_assist_generates_manual_only_prefill_and_event() -> None:

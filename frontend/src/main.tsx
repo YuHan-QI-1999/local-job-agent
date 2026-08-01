@@ -410,6 +410,7 @@ type JobSearchTarget = {
   id: string; name: string; roles: string[]; cities: string[]; salary_min_k?: number | null;
   salary_max_k?: number | null; experience?: string | null; education?: string | null;
   candidate_type?: string | null; job_type?: string | null; include_keywords: string[];
+  industries: string[]; company_sizes: string[]; work_modes: string[];
   exclude_keywords: string[]; role_aliases: string[]; locked_keywords: string[];
   suggested_keywords: string[]; search_mode: "strict" | "balanced" | "explore"; enabled: boolean;
 };
@@ -648,6 +649,7 @@ function App() {
   const [targetRoles, setTargetRoles] = useState("");
   const [targetCities, setTargetCities] = useState("");
   const [targetExclude, setTargetExclude] = useState("");
+  const [targetInclude, setTargetInclude] = useState("");
   const [targetRoleAliases, setTargetRoleAliases] = useState("");
   const [targetLocked, setTargetLocked] = useState("");
   const [targetSuggested, setTargetSuggested] = useState("");
@@ -724,10 +726,8 @@ function App() {
     setAutomationPolicies(policies);
     if (!activeDirectionId && targets[0]) {
       const first = targets[0];
-      setActiveDirectionId(first.id); setTargetName(first.name); setTargetRoles(first.roles.join(", "));
-      setTargetCities(first.cities.join(", ")); setTargetExclude(first.exclude_keywords.join(", "));
-      setTargetRoleAliases(first.role_aliases.join(", ")); setTargetLocked(first.locked_keywords.join(", "));
-      setTargetSuggested(first.suggested_keywords.join(", ")); setTargetSearchMode(first.search_mode);
+      setActiveDirectionId(first.id);
+      applyDirectionDraft(first);
     }
     const directionId = activeDirectionId || targets[0]?.id;
     if (directionId) {
@@ -780,13 +780,20 @@ function App() {
   useEffect(() => {
     if (!("Notification" in window) || Notification.permission !== "granted") return;
     if (window.localStorage.getItem("local-job-notifications") !== "enabled") return;
-    const urgent = actionInbox.find(item => item.kind === "browser_action");
+    const urgent = actionInbox.find(item => ["browser_action", "browser_ready", "automation_error"].includes(item.kind));
     if (!urgent) return;
     const lastId = window.localStorage.getItem("local-job-last-notification");
     if (lastId === urgent.id) return;
     new Notification("求职值班台需要你确认", { body: urgent.title });
     window.localStorage.setItem("local-job-last-notification", urgent.id);
   }, [actionInbox]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") refreshOperationalState().catch(() => undefined);
+    }, 12000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const latestEvidence = useMemo(() => evidence[0], [evidence]);
 
@@ -995,12 +1002,29 @@ function App() {
   async function loadApplicationRecord(applicationId: string) {
     const result = await api<ApplicationRecord>(`/applications/${applicationId}`);
     setSelectedApplication(result);
+    setSelectedJob(result.job_post_id);
+    if (result.resume_id) setSelectedResume(result.resume_id);
     setResumeExport(null);
     setResumeOptimization(null);
     setBrowserAssist(null);
     setApplicationStatus(result.status);
     setApplicationNotes(result.notes ?? "");
     await loadApplicationEvents(result.id);
+  }
+
+  async function openActiveTargetProgress() {
+    const target = targetWorkspace?.target_job;
+    if (!target) return;
+    setSelectedJob(target.job_post_id);
+    if (target.resume_id) setSelectedResume(target.resume_id);
+    const existing = applications.find(item => item.job_post_id === target.job_post_id);
+    if (existing) {
+      await loadApplicationRecord(existing.id);
+    } else {
+      setSelectedApplication(null); setApplicationEvents([]); setApplicationStatus("draft");
+      setApplicationNotes(""); setResumeExport(null); setResumeOptimization(null); setBrowserAssist(null);
+    }
+    navigate("apply");
   }
 
   async function loadApplicationEvents(applicationId: string) {
@@ -1218,6 +1242,19 @@ function App() {
 
   const splitValues = (value: string) => value.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean);
 
+  function applyDirectionDraft(target: JobSearchTarget) {
+    setTargetName(target.name); setTargetRoles(target.roles.join(", ")); setTargetCities(target.cities.join(", "));
+    setTargetInclude(target.include_keywords.join(", ")); setTargetExclude(target.exclude_keywords.join(", "));
+    setTargetRoleAliases(target.role_aliases.join(", ")); setTargetLocked(target.locked_keywords.join(", "));
+    setTargetSuggested(target.suggested_keywords.join(", ")); setTargetSearchMode(target.search_mode);
+    setTargetSalaryMin(target.salary_min_k == null ? "" : String(target.salary_min_k));
+    setTargetSalaryMax(target.salary_max_k == null ? "" : String(target.salary_max_k));
+    setTargetExperience(target.experience || ""); setTargetEducation(target.education || "");
+    setTargetIndustries(target.industries.join(", ")); setTargetCompanySizes(target.company_sizes.join(", "));
+    setTargetWorkModes(target.work_modes.join(", ")); setTargetCandidateType(target.candidate_type || "社招");
+    setTargetJobType(target.job_type || "全职");
+  }
+
   async function createSearchTarget() {
     setError("");
     setDirectionBusy("save");
@@ -1231,7 +1268,7 @@ function App() {
         salary_max_k: targetSalaryMax ? Number(targetSalaryMax) : null,
         experience: targetExperience || null, education: targetEducation || null,
         candidate_type: targetCandidateType || null, job_type: targetJobType || null,
-        include_keywords: [], exclude_keywords: splitValues(targetExclude),
+        include_keywords: splitValues(targetInclude), exclude_keywords: splitValues(targetExclude),
         role_aliases: splitValues(targetRoleAliases), locked_keywords: splitValues(targetLocked),
         suggested_keywords: splitValues(targetSuggested), search_mode: targetSearchMode,
         industries: splitValues(targetIndustries), company_sizes: splitValues(targetCompanySizes),
@@ -1249,11 +1286,7 @@ function App() {
     const target = searchTargets.find(item => item.id === targetId);
     if (!target) return;
     setActiveDirectionId(target.id);
-    setTargetName(target.name); setTargetRoles(target.roles.join(", ")); setTargetCities(target.cities.join(", "));
-    setTargetExclude(target.exclude_keywords.join(", ")); setTargetRoleAliases(target.role_aliases.join(", "));
-    setTargetLocked(target.locked_keywords.join(", ")); setTargetSuggested(target.suggested_keywords.join(", "));
-    setTargetSearchMode(target.search_mode); setTargetSalaryMin(target.salary_min_k == null ? "" : String(target.salary_min_k));
-    setTargetSalaryMax(target.salary_max_k == null ? "" : String(target.salary_max_k));
+    applyDirectionDraft(target);
     setDirectionSuggestions([]);
     Promise.all([
       api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(targetId)}&review_status=inbox`),
@@ -1263,7 +1296,10 @@ function App() {
 
   function newDirection() {
     setActiveDirectionId(""); setTargetName("新的求职方向"); setTargetRoles(""); setTargetCities("");
-    setTargetExclude(""); setTargetRoleAliases(""); setTargetLocked(""); setTargetSuggested("");
+    setTargetInclude(""); setTargetExclude(""); setTargetRoleAliases(""); setTargetLocked(""); setTargetSuggested("");
+    setTargetSalaryMin(""); setTargetSalaryMax(""); setTargetExperience(""); setTargetEducation("");
+    setTargetIndustries(""); setTargetCompanySizes(""); setTargetWorkModes("");
+    setTargetCandidateType("社招"); setTargetJobType("全职");
     setTargetSearchMode("balanced"); setDirectionSuggestions([]); setSearchTermPreview(null);
   }
 
@@ -1293,6 +1329,39 @@ function App() {
       window.setTimeout(() => refresh().catch(err => setError(String(err))), 1200);
       await refresh();
     } finally { setDailyRunBusy(false); }
+  }
+
+  async function refreshOperationalState() {
+    const [runs, inbox, browser, policies] = await Promise.allSettled([
+      api<DailySearchRun[]>("/search-agent/daily-runs"),
+      api<ActionInboxItem[]>("/search-agent/action-inbox"),
+      api<{ items: BrowserTask[] }>("/browser/tasks"),
+      api<AutomationPolicy[]>("/automation/policies"),
+    ]);
+    if (runs.status === "fulfilled") setDailyRuns(runs.value);
+    if (inbox.status === "fulfilled") setActionInbox(inbox.value);
+    if (browser.status === "fulfilled") setBrowserTasks(browser.value.items);
+    if (policies.status === "fulfilled") setAutomationPolicies(policies.value);
+  }
+
+  async function openTodayAction(item: ActionInboxItem) {
+    if (item.kind === "browser_action" && item.related_id) {
+      await resumeBrowserTask(item.related_id);
+      navigate("search");
+      return;
+    }
+    if ((item.kind === "target_action" || item.kind === "practice_action") && item.related_id) {
+      await loadTargetWorkspace(item.related_id, item.kind === "practice_action" ? "practice" : "overview");
+      navigate("targets");
+      return;
+    }
+    if (item.kind === "application_action" && item.related_id) {
+      await loadApplicationRecord(item.related_id);
+      navigate("apply");
+      return;
+    }
+    if (item.kind === "automation_error" && item.related_id) selectDirection(item.related_id);
+    navigate(item.action_view as AppView);
   }
 
   async function saveAutomationPolicy(payload: { enabled: boolean; run_time_local: string; include_public_search: boolean; include_platform_search: boolean }) {
@@ -1618,7 +1687,10 @@ function App() {
     await refresh();
   }
 
-  const waitingBrowserCount = browserTasks.filter((task) => task.status === "waiting_user").length;
+  const waitingBrowserCount = browserTasks.filter((task) => task.status === "waiting_user" || task.status === "ready").length;
+  const applicationContextJob = jobs.find(item => item.id === (selectedApplication?.job_post_id || selectedJob));
+  const applicationContextResume = resumes.find(item => item.id === (selectedApplication?.resume_id || selectedResume));
+  const applicationStage = selectedApplication?.status || applicationStatus;
   const selectedProviderPreset = providerPresets.find((item) => item.id === modelSettingsDraft?.provider);
   const viewMeta: Record<AppView, { eyebrow: string; title: string; description: string }> = {
     home: { eyebrow: "求职值班台", title: "今天", description: "只处理真正需要你决定的事情。" },
@@ -1650,13 +1722,14 @@ function App() {
         <DashboardPage
           counts={{ directions: searchTargets.length, candidates: jobs.filter(job => job.review_status === "inbox").length, targets: targetJobs.length, applications: applications.length, waitingBrowser: waitingBrowserCount }}
           directions={searchTargets}
+          activeDirectionId={activeDirectionId}
           actions={actionInbox}
           runs={dailyRuns}
           recentJobs={jobs.filter(job => job.review_status === "inbox").slice(0, 5).map((job) => ({ id: job.id, title: job.title, company: job.company_name_raw, city: job.city }))}
           busy={dailyRunBusy}
           onNavigate={navigate}
           onStart={(id) => startDailySearch(id).catch(err => setError(String(err)))}
-          onResumeTask={(id) => resumeBrowserTask(id).catch(err => setError(String(err)))}
+          onOpenAction={(item) => openTodayAction(item).catch(err => setError(String(err)))}
         />
       )}
 
@@ -1665,7 +1738,14 @@ function App() {
         resumes={resumes}
         activeId={activeDirectionId}
         selectedResumeId={selectedResume}
-        draft={{ name: targetName, roles: targetRoles, cities: targetCities, locked: targetLocked, exclude: targetExclude, aliases: targetRoleAliases, suggested: targetSuggested, searchMode: targetSearchMode }}
+        draft={{
+          name: targetName, roles: targetRoles, cities: targetCities, include: targetInclude,
+          locked: targetLocked, exclude: targetExclude, aliases: targetRoleAliases,
+          suggested: targetSuggested, searchMode: targetSearchMode,
+          salaryMin: targetSalaryMin, salaryMax: targetSalaryMax, experience: targetExperience,
+          education: targetEducation, industries: targetIndustries, companySizes: targetCompanySizes,
+          workModes: targetWorkModes, candidateType: targetCandidateType, jobType: targetJobType,
+        }}
         suggestions={directionSuggestions}
         preview={searchTermPreview}
         automation={automationPolicies.find(item => item.target_id === activeDirectionId) || null}
@@ -1674,7 +1754,15 @@ function App() {
         onNew={newDirection}
         onResume={setSelectedResume}
         onDraft={(field, value) => {
-          const setters: Record<string, (next: any) => void> = { name: setTargetName, roles: setTargetRoles, cities: setTargetCities, locked: setTargetLocked, exclude: setTargetExclude, aliases: setTargetRoleAliases, suggested: setTargetSuggested, searchMode: setTargetSearchMode };
+          const setters: Record<string, (next: any) => void> = {
+            name: setTargetName, roles: setTargetRoles, cities: setTargetCities, include: setTargetInclude,
+            locked: setTargetLocked, exclude: setTargetExclude, aliases: setTargetRoleAliases,
+            suggested: setTargetSuggested, searchMode: setTargetSearchMode,
+            salaryMin: setTargetSalaryMin, salaryMax: setTargetSalaryMax,
+            experience: setTargetExperience, education: setTargetEducation,
+            industries: setTargetIndustries, companySizes: setTargetCompanySizes,
+            workModes: setTargetWorkModes, candidateType: setTargetCandidateType, jobType: setTargetJobType,
+          };
           setters[field]?.(value);
         }}
         onSuggest={() => suggestSearchDirections().catch(err => setError(String(err)))}
@@ -1706,9 +1794,9 @@ function App() {
         debriefs={interviewDebriefs}
         onGeneratePractice={() => generateActivePractice().catch((err) => setError(String(err)))}
         onUpdatePractice={(id, payload) => updateActivePractice(id, payload).catch((err) => setError(String(err)))}
-        onSaveDebrief={(payload) => saveActiveDebrief(payload).catch((err) => setError(String(err)))}
+        onSaveDebrief={saveActiveDebrief}
         onNavigateSearch={() => navigate("search")}
-        onNavigateProgress={() => navigate("apply")}
+        onNavigateProgress={() => openActiveTargetProgress().catch((err) => setError(String(err)))}
         browserTasks={browserTasks}
         onResumeBrowserTask={(id) => resumeBrowserTask(id).catch((err) => setError(String(err)))}
         onNavigateLibrary={() => navigate("library")}
@@ -1873,6 +1961,7 @@ function App() {
         learnedFeedbackCount={learnedFeedbackCount}
         targetJobs={targetJobs}
         targets={searchTargets}
+        activeDirectionId={activeDirectionId}
         plans={searchPlans}
         browserTasks={browserTasks}
         pairing={browserPairing}
@@ -2040,29 +2129,30 @@ function App() {
         </div>
       </section>}
 
-      {activeView === "apply" && <section className="grid page-enter">
+      {activeView === "apply" && <div className="application-page page-enter">
+        <header className="application-handoff">
+          <div><span className="eyebrow">当前推进岗位</span><h1>{applicationContextJob?.title || "先从重点岗位选择一份工作"}</h1><p>{[applicationContextJob?.company_name_raw, applicationContextJob?.city, applicationContextResume?.name].filter(Boolean).join(" · ") || "从重点岗位进入时，系统会自动带上岗位和简历。"}</p></div>
+          {applicationContextJob?.source_url && <a className="source-pill" href={applicationContextJob.source_url} target="_blank" rel="noreferrer">核对原岗位 ↗</a>}
+        </header>
+        <div className="application-track" aria-label="投递推进阶段">
+          {["draft", "ready", "applied", "written_test", "interview", "offer"].map((status, index) => <div className={applicationStageRank(applicationStage) >= index ? "done" : ""} key={status}><span>{applicationStageRank(applicationStage) > index ? "✓" : index + 1}</span><strong>{applicationStageName(status)}</strong></div>)}
+        </div>
+      <section className="grid application-grid">
         <div className="panel">
-          <h2>投递记录</h2>
+          <span className="eyebrow">岗位交接单</span><h2>{selectedApplication ? "更新这份岗位的进度" : "建立投递记录"}</h2>
           <div className="row application-row">
             <label>
-              Status
+              当前阶段
               <select value={applicationStatus} onChange={(e: any) => setApplicationStatus(e.target.value)}>
-                <option value="draft">Draft</option>
-                <option value="ready">Ready</option>
-                <option value="applied">Applied</option>
-                <option value="written_test">Written test</option>
-                <option value="interview">Interview</option>
-                <option value="offer">Offer</option>
-                <option value="rejected">Rejected</option>
-                <option value="withdrawn">Withdrawn</option>
+                <option value="draft">准备材料</option><option value="ready">可以投递</option><option value="applied">已投递</option><option value="written_test">笔试中</option><option value="interview">面试中</option><option value="offer">已获 Offer</option><option value="rejected">未通过</option><option value="withdrawn">已放弃</option>
               </select>
             </label>
             <label className="wide-field">
-              Notes
-              <textarea value={applicationNotes} onChange={(e: any) => setApplicationNotes(e.target.value)} placeholder="deadline, channel, contact, reminders" />
+              备注
+              <textarea value={applicationNotes} onChange={(e: any) => setApplicationNotes(e.target.value)} placeholder="投递渠道、联系人、截止时间或需要记住的事项" />
             </label>
-            <button onClick={() => createApplicationRecord().catch((err) => setError(String(err)))} disabled={!selectedJob}>
-              Create application
+            <button onClick={() => (selectedApplication ? updateApplicationRecord() : createApplicationRecord()).catch((err) => setError(String(err)))} disabled={!selectedJob}>
+              {selectedApplication ? "保存阶段和备注" : "为当前岗位建立记录"}
             </button>
           </div>
           <div className="task-list">
@@ -2078,7 +2168,7 @@ function App() {
         </div>
 
         <div className="panel">
-          <h2>投递材料</h2>
+          <span className="eyebrow">下一步</span><h2>材料与人工投递</h2>
           {selectedApplication ? (
             <div>
               <p className="muted">
@@ -2086,53 +2176,53 @@ function App() {
               </p>
               <div className="button-row">
                 <button className="secondary-button" onClick={() => updateApplicationRecord().catch((err) => setError(String(err)))}>
-                  Save status/notes
+                  保存阶段和备注
                 </button>
                 <button onClick={() => generateApplicationMaterials().catch((err) => setError(String(err)))}>
-                  Generate package
+                  整理投递材料
                 </button>
                 <button className="secondary-button" onClick={() => generateBrowserAssist().catch((err) => setError(String(err)))}>
-                  Browser assist
+                  准备浏览器填写提示
                 </button>
                 <button className="secondary-button" onClick={() => generateResumeExport("markdown").catch((err) => setError(String(err)))}>
-                  Generate Markdown draft
+                  导出 Markdown 简历
                 </button>
                 <button className="secondary-button" onClick={() => generateResumeExport("html").catch((err) => setError(String(err)))}>
-                  Generate HTML draft
+                  导出 HTML 简历
                 </button>
                 <button className="secondary-button" onClick={() => generateResumeExport("latex").catch((err) => setError(String(err)))}>
-                  Generate LaTeX draft
+                  导出 LaTeX 简历
                 </button>
                 <button className="secondary-button" onClick={() => generateResumeExport("pdf").catch((err) => setError(String(err)))}>
-                  Generate PDF draft
+                  导出 PDF 简历
                 </button>
                 <button className="secondary-button" onClick={() => generateResumeOptimization().catch((err) => setError(String(err)))}>
-                  Generate optimization
+                  生成简历优化建议
                 </button>
                 {selectedApplication.source_url && (
                   <a className="link-button" href={selectedApplication.source_url} target="_blank" rel="noreferrer">
-                    Open source
+                    打开原岗位
                   </a>
                 )}
               </div>
               <div className="report-block">
-                <h3>Application Events</h3>
+                <h3>行动与时间提醒</h3>
                 <div className="filter-grid">
                   <select value={eventType} onChange={(e: any) => setEventType(e.target.value)}>
-                    <option value="deadline">Deadline</option>
-                    <option value="open_source">Open source</option>
-                    <option value="submit">Submit</option>
-                    <option value="written_test">Written test</option>
-                    <option value="interview">Interview</option>
-                    <option value="follow_up">Follow up</option>
-                    <option value="note">Note</option>
-                    <option value="todo">Todo</option>
+                    <option value="deadline">截止时间</option>
+                    <option value="open_source">核对岗位</option>
+                    <option value="submit">人工投递</option>
+                    <option value="written_test">笔试</option>
+                    <option value="interview">面试</option>
+                    <option value="follow_up">跟进</option>
+                    <option value="note">备注</option>
+                    <option value="todo">待办</option>
                   </select>
-                  <input value={eventTitle} onChange={(e: any) => setEventTitle(e.target.value)} placeholder="next step title" />
-                  <input value={eventDueAt} onChange={(e: any) => setEventDueAt(e.target.value)} placeholder="due at, e.g. 2026-08-01T20:00:00Z" />
-                  <input value={eventNote} onChange={(e: any) => setEventNote(e.target.value)} placeholder="note" />
+                  <input value={eventTitle} onChange={(e: any) => setEventTitle(e.target.value)} placeholder="下一步要做什么" />
+                  <input value={eventDueAt} onChange={(e: any) => setEventDueAt(e.target.value)} placeholder="时间，如 2026-08-01T20:00:00+08:00" />
+                  <input value={eventNote} onChange={(e: any) => setEventNote(e.target.value)} placeholder="补充说明" />
                   <button className="secondary-button" onClick={() => createApplicationEvent().catch((err) => setError(String(err)))} disabled={!eventTitle.trim()}>
-                    Add event
+                    加入行动清单
                   </button>
                 </div>
                 {applicationEvents.map((item) => (
@@ -2145,17 +2235,17 @@ function App() {
                     <div className="button-row">
                       {item.status !== "done" && (
                         <button className="secondary-button" onClick={() => updateApplicationEventStatus(item.id, "done").catch((err) => setError(String(err)))}>
-                          Mark done
+                          标记完成
                         </button>
                       )}
                       {item.status === "done" && (
                         <button className="secondary-button" onClick={() => updateApplicationEventStatus(item.id, "todo").catch((err) => setError(String(err)))}>
-                          Reopen
+                          重新打开
                         </button>
                       )}
                       {item.source_url && (
                         <a className="link-button" href={item.source_url} target="_blank" rel="noreferrer">
-                          Open source
+                          打开相关页面
                         </a>
                       )}
                     </div>
@@ -2164,15 +2254,15 @@ function App() {
               </div>
               {browserAssist && (
                 <div className="report-block">
-                  <h3>Browser Assist</h3>
-                  <p className="muted">Manual-only. No automatic submission or form filling.</p>
+                  <h3>浏览器填写提示</h3>
+                  <p className="muted">只整理人工填写所需信息，不会自动提交或替你发送消息。</p>
                   {browserAssist.source_url && (
                     <a className="link-button" href={browserAssist.source_url} target="_blank" rel="noreferrer">
-                      Open source
+                      打开原岗位
                     </a>
                   )}
-                  <ReportBlock title="Manual steps" items={browserAssist.manual_steps} />
-                  <ReportBlock title="Safety guardrails" items={browserAssist.safety_guardrails} />
+                  <ReportBlock title="人工操作步骤" items={browserAssist.manual_steps} />
+                  <ReportBlock title="安全边界" items={browserAssist.safety_guardrails} />
                   <pre>{browserAssist.prefill_notes}</pre>
                 </div>
               )}
@@ -2230,10 +2320,10 @@ function App() {
               )}
             </div>
           ) : (
-            <p className="muted">Create or select an application to generate a local, source-linked package.</p>
+            <div className="application-empty"><strong>先建立当前岗位的投递记录</strong><p>系统会沿用重点岗位中选择的简历，并把材料、提醒和后续面试记录绑定到这份岗位。</p></div>
           )}
         </div>
-      </section>}
+      </section></div>}
 
       {(activeView === "prepare" || activeView === "settings") && <section className="grid page-enter">
         {activeView === "prepare" && <div className="panel">
@@ -2616,6 +2706,20 @@ function ReportBlock({ title, items }: { title: string; items: string[] }) {
       {items.length ? <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul> : <p className="muted">暂无</p>}
     </div>
   );
+}
+
+function applicationStageRank(status: string) {
+  const stages = ["draft", "ready", "applied", "written_test", "interview", "offer"];
+  if (status === "rejected" || status === "withdrawn") return 2;
+  const index = stages.indexOf(status);
+  return index < 0 ? 0 : index;
+}
+
+function applicationStageName(status: string) {
+  return ({
+    draft: "准备材料", ready: "可以投递", applied: "已投递",
+    written_test: "笔试", interview: "面试", offer: "Offer",
+  } as Record<string, string>)[status] || status;
 }
 
 createRoot(document.getElementById("root")!).render(<App />);

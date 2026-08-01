@@ -308,7 +308,7 @@ def execute_daily_search_run(run_id: str) -> None:
     summary = f"本轮已发现 {found_count} 个岗位线索。" if found_count else "自动搜索已执行；已登录平台任务可能需要你确认页面。"
     repo.execute(
         "UPDATE daily_search_runs SET status=?, summary=?, finished_at=? WHERE id=?",
-        (status, summary, utc_now(), run_id),
+        (status, summary, utc_now() if status in {"completed", "partial_failed", "failed"} else None, run_id),
     )
 
 
@@ -328,6 +328,16 @@ def list_daily_search_runs(limit: int = 30) -> list[DailySearchRunResponse]:
 def list_action_inbox() -> list[ActionInboxItem]:
     items: list[ActionInboxItem] = []
     for row in repo.fetch_all(
+        """SELECT id, platform FROM browser_tasks
+        WHERE status='ready' ORDER BY updated_at DESC LIMIT 8"""
+    ):
+        items.append(ActionInboxItem(
+            id=f"browser-ready:{row['id']}", kind="browser_ready",
+            title=f"在浏览器扩展中执行 {row['platform']} 任务",
+            detail="任务已经排好队。打开对应平台并在本地扩展中点击“执行下一个任务”。",
+            action_label="查看执行指引", action_view="search", related_id=row["id"], priority=95,
+        ))
+    for row in repo.fetch_all(
         """SELECT id, platform, user_action_reason FROM browser_tasks
         WHERE status='waiting_user' ORDER BY updated_at DESC"""
     ):
@@ -335,6 +345,47 @@ def list_action_inbox() -> list[ActionInboxItem]:
             id=f"browser:{row['id']}", kind="browser_action", title=f"继续 {row['platform']} 页面任务",
             detail=row["user_action_reason"] or "请检查登录、验证码或当前搜索条件。",
             action_label="现在处理", action_view="search", related_id=row["id"], priority=100,
+        ))
+    for row in repo.fetch_all(
+        """SELECT tj.id, jp.title,
+                  COUNT(tpi.id) AS total,
+                  SUM(CASE WHEN tpi.status='ready' THEN 1 ELSE 0 END) AS ready_count
+           FROM target_jobs tj JOIN job_posts jp ON jp.id=tj.job_post_id
+           JOIN target_practice_items tpi ON tpi.target_job_id=tj.id
+           WHERE tj.status NOT IN ('rejected', 'archived')
+           GROUP BY tj.id, jp.title HAVING ready_count < total
+           ORDER BY tj.updated_at DESC LIMIT 5"""
+    ):
+        remaining = row["total"] - (row["ready_count"] or 0)
+        items.append(ActionInboxItem(
+            id=f"practice:{row['id']}", kind="practice_action", title=f"继续准备“{row['title']}”",
+            detail=f"还有 {remaining} 道岗位问题尚未标记为已掌握。",
+            action_label="继续练习", action_view="targets", related_id=row["id"], priority=55,
+        ))
+    for row in repo.fetch_all(
+        """SELECT ae.id, ae.application_id, ae.title, ae.due_at, jp.title AS job_title
+           FROM application_events ae
+           JOIN applications a ON a.id=ae.application_id
+           JOIN job_posts jp ON jp.id=a.job_post_id
+           WHERE ae.status='todo' AND ae.event_type NOT IN ('open_source', 'submit')
+           ORDER BY CASE WHEN ae.due_at IS NULL OR ae.due_at='' THEN 1 ELSE 0 END,
+                    ae.due_at, ae.created_at LIMIT 8"""
+    ):
+        due = f"截止 {row['due_at']}" if row["due_at"] else "尚未设置时间"
+        items.append(ActionInboxItem(
+            id=f"application:{row['id']}", kind="application_action",
+            title=f"{row['job_title']}：{row['title']}", detail=due,
+            action_label="打开进度", action_view="apply", related_id=row["application_id"], priority=65,
+        ))
+    for row in repo.fetch_all(
+        """SELECT ap.id, ap.target_id, jst.name, ap.last_status, ap.last_error
+           FROM automation_policies ap JOIN job_search_targets jst ON jst.id=ap.target_id
+           WHERE ap.last_status IN ('failed', 'partial_failed') ORDER BY ap.updated_at DESC LIMIT 5"""
+    ):
+        items.append(ActionInboxItem(
+            id=f"automation:{row['id']}", kind="automation_error",
+            title=f"“{row['name']}”自动搜索未完整完成", detail=row["last_error"] or "请检查搜索服务或来源设置。",
+            action_label="检查值班设置", action_view="directions", related_id=row["target_id"], priority=85,
         ))
     for row in repo.fetch_all(
         """SELECT tj.id, tj.resume_id, jp.title,

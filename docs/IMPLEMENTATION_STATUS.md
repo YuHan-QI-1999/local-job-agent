@@ -70,9 +70,9 @@ Implemented a runnable local-first skeleton:
 - Search directions keep user-locked core roles/keywords separate from accepted role aliases and optional system-suggested exploration keywords.
 - Resume- and local-market-based direction suggestions explain their source and remain opt-in; strict, balanced, and explore modes control query expansion.
 - Daily search runs wrap internal search plans so ordinary users can start one search action while plan steps and connector details remain available under advanced details.
-- The local action inbox surfaces only required setup, browser login/CAPTCHA/condition confirmation, and unfinished target-campaign actions.
+- The local action inbox surfaces required setup, queued and paused browser tasks, unfinished target practice, application reminders, automation failures, and unfinished target-campaign actions; the frontend refreshes this operational state while visible.
 - Candidate dismissal reasons are stored locally for future recommendation-boundary improvement.
-- Server-side job recommendations rank candidates against a selected direction and return explainable core-role, alias, required-keyword, exclusion, city, freshness, duplicate, and prior-feedback signals.
+- Server-side job recommendations rank candidates against the active direction and return explainable core-role, alias, required-keyword, exclusion, city, salary, education, experience, freshness, duplicate, and prior-feedback signals.
 - Feedback is associated with the active search direction; repeated company rejection and same-title direction rejection can lower later recommendations with a visible explanation.
 - Search-term preview exposes the exact saved queries, expansion mode, active keywords, and exclusions before a daily run.
 - Marking a candidate as interesting can automatically choose the best local resume, create the target campaign, run matching, attach existing interview evidence, generate initial preparation, and create bounded interview-search tasks.
@@ -92,6 +92,7 @@ Implemented a runnable local-first skeleton:
 - Preparation report generation filters interview evidence by explicit company/role scope when available.
 - Preparation report generation supports user-selected interview evidence scope: `strict`, `broad_role`, or `all`, and persists the chosen scope metadata.
 - Application tracker schema and API for local application records, status updates, notes, source links, and persisted material packages.
+- The application UI is organized as a per-job handoff sheet with carried-over job/resume context, a stage track, one primary next action, materials, and reminders; application stages synchronize back to the target-job workspace and duplicate records for the same job are avoided.
 - Application material package generation that combines selected job, selected resume, confirmed facts, denied facts, match gaps, source URL, and a submission checklist.
 - Application material packages include active local memory as context without converting memory into resume claims.
 - Application packages treat denied resume facts as guardrails and expose required denied skills as `do_not_claim` instead of resume optimization input.

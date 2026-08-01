@@ -230,7 +230,7 @@ def resume_task(task_id: str) -> BrowserTaskResponse:
         conn.commit()
     finally:
         conn.close()
-    _sync_plan_step(task_id, "waiting_user", None)
+    _sync_plan_step(task_id, "running", None)
     return get_browser_task(task_id)
 
 
@@ -342,13 +342,18 @@ def _sync_interview_query(task_id: str, status: str) -> None:
                FROM interview_search_queries WHERE run_id=?""",
             (query_row["run_id"],),
         ).fetchone()
-        run_status = "completed" if totals["total"] == totals["completed"] else "running"
+        if totals["total"] == totals["completed"]:
+            run_status = "completed"
+        elif totals["total"] == (totals["completed"] or 0) + (totals["errors"] or 0):
+            run_status = "partial_failed"
+        else:
+            run_status = "running"
         conn.execute(
             """UPDATE interview_search_runs SET status=?, found_count=?, imported_count=?, error_count=?,
                started_at=COALESCE(started_at, ?), finished_at=? WHERE id=?""",
             (
                 run_status, totals["found"] or 0, totals["found"] or 0, totals["errors"] or 0,
-                utc_now(), utc_now() if run_status == "completed" else None, query_row["run_id"],
+                utc_now(), utc_now() if run_status in {"completed", "partial_failed"} else None, query_row["run_id"],
             ),
         )
         conn.commit()
@@ -426,9 +431,40 @@ def _sync_plan_step(task_id: str, status: str, message: str | None) -> None:
                     "UPDATE search_plans SET status=?, finished_at=? WHERE id=?",
                     (plan_status, finished_at, step_row["plan_id"]),
                 )
+                _sync_daily_run(conn, step_row["plan_id"], plan_status, finished_at)
             conn.commit()
     finally:
         conn.close()
+
+
+def _sync_daily_run(conn, plan_id: str, plan_status: str, finished_at: str | None) -> None:
+    run = conn.execute(
+        "SELECT id, target_id FROM daily_search_runs WHERE plan_id=? ORDER BY created_at DESC LIMIT 1",
+        (plan_id,),
+    ).fetchone()
+    if run is None:
+        return
+    found_count = conn.execute(
+        "SELECT COALESCE(SUM(result_count), 0) FROM search_plan_steps WHERE plan_id=?", (plan_id,)
+    ).fetchone()[0]
+    if plan_status == "completed":
+        summary = f"本轮搜索已完成，共整理 {found_count} 个岗位线索。"
+    elif plan_status == "partial_failed":
+        summary = f"本轮部分来源执行失败，已整理 {found_count} 个岗位线索。"
+    elif plan_status == "waiting_user":
+        summary = "已登录招聘平台需要你确认页面后继续。"
+    else:
+        summary = "浏览器任务正在继续执行。"
+    conn.execute(
+        "UPDATE daily_search_runs SET status=?, summary=?, finished_at=? WHERE id=?",
+        (plan_status, summary, finished_at, run["id"]),
+    )
+    conn.execute(
+        """UPDATE automation_policies SET last_status=?, last_error=?, updated_at=?
+           WHERE target_id=? AND last_run_at IS NOT NULL""",
+        (plan_status, None if plan_status == "completed" else plan_status if plan_status == "partial_failed" else None,
+         utc_now(), run["target_id"]),
+    )
 
 
 def _validate_platform_url(platform: str, url: str) -> None:

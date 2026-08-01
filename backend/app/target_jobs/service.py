@@ -175,6 +175,17 @@ def prepare_target_job(target_id: str, interview_scope: str = "strict"):
 
 def create_interview_search(target_id: str) -> InterviewSearchRunResponse:
     target = get_target_job(target_id)
+    conn = get_connection()
+    try:
+        active = conn.execute(
+            """SELECT id FROM interview_search_runs WHERE target_job_id=?
+               AND status IN ('ready', 'running') ORDER BY created_at DESC LIMIT 1""",
+            (target_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if active:
+        return get_interview_search_run(active["id"])
     job = target.job
     company = (job.get("company_name_raw") or "").strip()
     role = (job.get("title") or "").strip()
@@ -546,9 +557,9 @@ def get_workspace(target_id: str) -> TargetJobWorkspaceResponse:
         next_action = {"kind": "select_resume", "title": "选择用于这个岗位的简历", "view": "match"}
     elif latest_match is None:
         next_action = {"kind": "analyze", "title": "生成岗位匹配分析", "view": "match"}
-    elif not items and intelligence.get("latest_search_run"):
+    elif not items and intelligence.get("latest_search_run") and intelligence["latest_search_run"].get("status") not in {"completed", "partial_failed", "failed"}:
         next_action = {"kind": "continue_interview_search", "title": "完成已创建的面经搜集任务", "view": "interview"}
-    elif not items:
+    elif not items and not intelligence.get("latest_search_run"):
         next_action = {"kind": "collect_interviews", "title": "搜集这个岗位的面经", "view": "interview"}
     elif latest_prep is None:
         next_action = {"kind": "prepare", "title": "生成岗位准备计划", "view": "preparation"}

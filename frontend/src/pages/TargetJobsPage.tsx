@@ -66,7 +66,7 @@ type Props = {
   debriefs: Debrief[];
   onGeneratePractice: () => void;
   onUpdatePractice: (id: string, payload: { user_answer?: string; status?: string }) => void;
-  onSaveDebrief: (payload: Record<string, unknown>) => void;
+  onSaveDebrief: (payload: Record<string, unknown>) => Promise<void>;
   onNavigateSearch: () => void;
   onNavigateProgress: () => void;
   browserTasks: { id: string; platform: string; status: string; captured_count: number; max_jobs: number; user_action_reason?: string | null; query?: Record<string, unknown> }[];
@@ -88,6 +88,8 @@ export function TargetJobsPage(props: Props) {
   const [collectorStep, setCollectorStep] = useState(1);
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
   const [debriefOpen, setDebriefOpen] = useState(false);
+  const [debriefSaving, setDebriefSaving] = useState(false);
+  const [debriefError, setDebriefError] = useState("");
   const [debrief, setDebrief] = useState({ stage: "一面", outcome: "pending", difficulty: "", questions: "", went_well: "", gaps: "", next_action: "", notes: "" });
   if (!props.targets.length) {
     return <section className="target-empty page-enter"><span className="eyebrow">目标岗位</span><h1>先选一个真正想争取的岗位</h1><p>加入目标后，简历匹配、面经搜集、准备计划和投递进度都会围绕它展开。</p><button onClick={props.onNavigateSearch}>去岗位档案选择</button></section>;
@@ -159,18 +161,19 @@ export function TargetJobsPage(props: Props) {
         {props.tab === "practice" && <div className="dossier-section practice-desk">
           <SectionLead eyebrow="面经问题 × 匹配风险" title="练到能用自己的经历讲清楚" action="整理练习题" busy={props.busy === "practice"} onAction={props.onGeneratePractice} />
           <div className="practice-meter"><div><strong>{props.workspace.practice_summary.ready}/{props.workspace.practice_summary.total}</strong><span>已掌握</span></div><p>回答草稿只保存在本地。提示词会要求使用可核对经历，不会替你编造项目。</p><button className="secondary-button" onClick={() => setDebriefOpen(!debriefOpen)}>＋ 面试后复盘</button></div>
-          {debriefOpen && <form className="debrief-sheet" onSubmit={event => { event.preventDefault(); props.onSaveDebrief({
+          {debriefOpen && <form className="debrief-sheet" onSubmit={async event => { event.preventDefault(); setDebriefSaving(true); setDebriefError(""); try { await props.onSaveDebrief({
             stage: debrief.stage, outcome: debrief.outcome, difficulty: debrief.difficulty ? Number(debrief.difficulty) : null,
             questions: splitLines(debrief.questions), went_well: splitLines(debrief.went_well), gaps: splitLines(debrief.gaps),
             next_action: debrief.next_action || null, notes: debrief.notes || null,
-          }); setDebriefOpen(false); setDebrief({ stage: "一面", outcome: "pending", difficulty: "", questions: "", went_well: "", gaps: "", next_action: "", notes: "" }); }}>
+          }); setDebriefOpen(false); setDebrief({ stage: "一面", outcome: "pending", difficulty: "", questions: "", went_well: "", gaps: "", next_action: "", notes: "" }); } catch { setDebriefError("保存失败，内容仍保留在这里。请检查本地后端后重试。"); } finally { setDebriefSaving(false); } }}>
             <header><div><span className="eyebrow">两分钟复盘</span><h3>趁记忆还新鲜，留下真实问题</h3></div><button type="button" className="text-button" onClick={() => setDebriefOpen(false)}>关闭</button></header>
             <div className="debrief-grid"><label>阶段<input value={debrief.stage} onChange={event => setDebrief({ ...debrief, stage: event.target.value })} placeholder="一面 / 二面 / 笔试" /></label><label>结果<select value={debrief.outcome} onChange={event => setDebrief({ ...debrief, outcome: event.target.value })}><option value="pending">等待结果</option><option value="passed">通过</option><option value="rejected">未通过</option><option value="unknown">未知</option></select></label><label>难度 1–5<input type="number" min="1" max="5" value={debrief.difficulty} onChange={event => setDebrief({ ...debrief, difficulty: event.target.value })} /></label></div>
             <label>实际问了什么<textarea value={debrief.questions} onChange={event => setDebrief({ ...debrief, questions: event.target.value })} placeholder="每行一个问题；保存后自动进入练习题" /></label>
             <div className="debrief-halves"><label>讲得比较好的地方<textarea value={debrief.went_well} onChange={event => setDebrief({ ...debrief, went_well: event.target.value })} /></label><label>卡住或需要补齐<textarea value={debrief.gaps} onChange={event => setDebrief({ ...debrief, gaps: event.target.value })} /></label></div>
             <label>下一步<input value={debrief.next_action} onChange={event => setDebrief({ ...debrief, next_action: event.target.value })} placeholder="例如：周五前补一版项目取舍回答" /></label>
             <label>补充笔记<textarea value={debrief.notes} onChange={event => setDebrief({ ...debrief, notes: event.target.value })} /></label>
-            <footer><small>复盘会作为这个岗位的私有本地证据保存。</small><button disabled={props.busy === "debrief"}>{props.busy === "debrief" ? "保存中…" : "保存并回到练习"}</button></footer>
+            {debriefError && <p className="inline-save-error">{debriefError}</p>}
+            <footer><small>复盘会作为这个岗位的私有本地证据保存。</small><button disabled={debriefSaving}>{debriefSaving ? "保存中…" : "保存并回到练习"}</button></footer>
           </form>}
           {props.practiceItems.length ? <div className="practice-stack">{props.practiceItems.map((item, index) => <article className={`practice-card ${item.status}`} key={item.id}>
             <header><span>{String(index + 1).padStart(2, "0")}</span><div><small>{practiceSource(item.source_type)}</small><h3>{item.prompt}</h3></div><strong>{practiceStatus(item.status)}</strong></header>
