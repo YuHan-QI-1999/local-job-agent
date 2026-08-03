@@ -17,7 +17,11 @@ Implemented a runnable local-first skeleton:
 - Deterministic JD parsing into `JobPost`.
 - Job parsing deduplicates stable source URLs into one `JobPost`, updates `last_seen_at/status`, and records content changes in `job_post_versions`.
 - Job versions API exposes version snapshots, source evidence IDs, content hashes, and observed times for traceability.
-- Deterministic resume parsing into a simple profile.
+- Resume import keeps the original text visible, deduplicates repeated saves with the same name and content, and can immediately run a reviewable first-pass analysis.
+- Resume analysis extracts skills, education clues, grouped company/internship/project experience blocks, and candidate job directions; it uses deterministic local rules by default and optional BYOK AI enhancement only when the matching privacy permission is enabled.
+- The resume workbench presents a guided `导入 → 检查识别 → 确认方向` flow, keeps pending facts first, moves reviewed facts into a lower collapsible section, and supports rerunning analysis for an existing resume.
+- Same-name resume options expose confirmed-fact counts and update times. Deleting one resume no longer removes a raw artifact shared by another resume; the shared artifact is cleaned only after its last resume is deleted.
+- The direction page includes an explicit resume-to-direction onboarding path, returns visible success/empty/error feedback, scrolls generated results into view, and keeps all generated role/keyword suggestions opt-in and editable.
 - Deterministic resume-to-job gap analysis.
 - Match reports are persisted as low-trust local `match_report` evidence so RAG can retrieve gap, risk, and recommendation summaries with local citations.
 - Resume facts API with `inferred`, `confirmed`, and `denied` statuses.
@@ -204,7 +208,7 @@ cd backend
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Result: passed with 73 tests, including explainable recommendation feedback/duplicate/freshness signals, saved search-term preview, user-controlled direction expansion, daily-run plan wrapping, automatic target-campaign preparation/readiness, candidate triage persistence, target-job workspaces, interview question intelligence and coverage, bounded Nowcoder tasks, target/plan generation, public discovery execution, HTML snapshots, browser pairing/task/capture lifecycle, platform pause states, URL guardrails, and worker leases.
+Result: passed with 80 tests, including grouped reviewable resume analysis, idempotent repeated resume saves, shared-artifact-safe resume deletion, explainable recommendation feedback/duplicate/freshness signals, saved search-term preview, user-controlled direction expansion, daily-run plan wrapping, automatic target-campaign preparation/readiness, candidate triage persistence, target-job workspaces, interview question intelligence and coverage, bounded Nowcoder tasks, target/plan generation, public discovery execution, HTML snapshots, browser pairing/task/capture lifecycle, platform pause states, URL guardrails, and worker leases.
 
 Frontend build:
 

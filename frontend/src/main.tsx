@@ -68,9 +68,30 @@ type Resume = {
   id: string;
   name: string;
   raw_text: string;
-  profile: { skills?: string[]; education?: string[]; summary?: string };
+  profile: {
+    skills?: string[]; education?: string[]; summary?: string; analysis_summary?: string;
+    experience_highlights?: string[]; direction_candidates?: string[];
+    experience_groups?: ResumeExperienceGroup[];
+    ai_enhanced?: boolean; analysis_reason?: string | null;
+  };
   facts: ResumeFact[];
   target_direction?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+type ResumeExperienceGroup = { title: string; kind: string; period?: string | null; highlights: string[] };
+
+type ResumeAnalysis = {
+  resume: Resume;
+  summary: string;
+  skills: string[];
+  education: string[];
+  experience_highlights: string[];
+  experience_groups: ResumeExperienceGroup[];
+  direction_candidates: string[];
+  ai_enhanced: boolean;
+  analysis_reason?: string | null;
 };
 
 type ResumeFact = {
@@ -477,10 +498,16 @@ type BrowserTask = {
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = init?.body instanceof FormData;
-  const res = await fetch(`${API_BASE}${path}`, {
-    headers: { ...(isFormData ? {} : { "Content-Type": "application/json" }), ...(init?.headers ?? {}) },
-    ...init,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      headers: { ...(isFormData ? {} : { "Content-Type": "application/json" }), ...(init?.headers ?? {}) },
+      ...init,
+    });
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(`无法连接本地后端（${detail}）。请确认后端仍在运行后重试。`);
+  }
   if (!res.ok) {
     throw new Error(await res.text());
   }
@@ -555,6 +582,10 @@ function App() {
   const [resumes, setResumes] = useState<Resume[]>([]);
   const [resumeVersions, setResumeVersions] = useState<ResumeVersion[]>([]);
   const [resumeVersionDiff, setResumeVersionDiff] = useState<ResumeVersionDiff | null>(null);
+  const [resumeAnalysis, setResumeAnalysis] = useState<ResumeAnalysis | null>(null);
+  const [resumeImportBusy, setResumeImportBusy] = useState(false);
+  const [resumeDeleteBusy, setResumeDeleteBusy] = useState(false);
+  const [resumeSavedNotice, setResumeSavedNotice] = useState("");
   const [selectedResume, setSelectedResume] = useState("");
   const [selectedJob, setSelectedJob] = useState("");
   const [report, setReport] = useState<MatchReport | null>(null);
@@ -867,14 +898,58 @@ function App() {
   }
 
   async function importResume() {
-    setError("");
-    const resume = await api<Resume>("/resumes", {
-      method: "POST",
-      body: JSON.stringify({ name: resumeName, text: resumeText }),
+    setError(""); setResumeSavedNotice(""); setResumeImportBusy(true);
+    try {
+      const resume = await api<Resume>("/resumes", {
+        method: "POST",
+        body: JSON.stringify({ name: resumeName, text: resumeText }),
+      });
+      setSelectedResume(resume.id);
+      setResumeText(resume.raw_text);
+      await analyzeResumeRecord(resume.id);
+      setResumeSavedNotice("简历已保存并完成首轮分析。请检查识别结果，再确认求职方向。");
+      await refresh();
+    } finally {
+      setResumeImportBusy(false);
+    }
+  }
+
+  async function analyzeResumeRecord(resumeId: string) {
+    const analysis = await api<ResumeAnalysis>(`/resumes/${resumeId}/analyze`, { method: "POST" });
+    const suggestions = await api<{ items: DirectionSuggestion[] }>("/search-agent/direction-suggestions", {
+      method: "POST", body: JSON.stringify({ resume_id: resumeId, target_id: null }),
     });
-    setSelectedResume(resume.id);
-    setResumeText("");
+    setResumeAnalysis(analysis);
+    setDirectionSuggestions(suggestions.items);
+    return analysis;
+  }
+
+  async function analyzeSelectedResume() {
+    if (!selectedResume) return;
+    setError(""); setResumeSavedNotice(""); setResumeImportBusy(true);
+    try {
+      await analyzeResumeRecord(selectedResume);
+      setResumeSavedNotice("当前简历已重新分析。请检查识别结果和候选方向。");
+      await refresh();
+    } finally {
+      setResumeImportBusy(false);
+    }
+  }
+
+  async function updateRecognizedFact(fact: ResumeFact, status: "confirmed" | "denied") {
+    setError("");
+    await api<ResumeFact>(`/resumes/${fact.resume_id}/facts`, {
+      method: "POST",
+      body: JSON.stringify({
+        fact_type: fact.fact_type, value: fact.value, status,
+        source: "user_review", note: status === "confirmed" ? "用户确认识别正确" : "用户确认不应使用",
+      }),
+    });
     await refresh();
+    if (resumeAnalysis?.resume.id === fact.resume_id) {
+      const refreshed = await api<Resume>(`/resumes/${fact.resume_id}`);
+      setResumeAnalysis(previous => previous ? { ...previous, resume: refreshed } : previous);
+    }
   }
 
   async function loadJobVersions(jobId: string) {
@@ -886,17 +961,28 @@ function App() {
   async function deleteSelectedResume() {
     if (!selectedResume) return;
     setError("");
-    if (!window.confirm("Delete this resume and its derived reports/exports?")) {
+    const selected = resumes.find(item => item.id === selectedResume);
+    const nextResume = resumes.find(item => item.id !== selectedResume);
+    if (!window.confirm(`确定删除“${selected?.name || "当前简历"}”吗？相关分析和导出也会删除，此操作不可撤销。`)) {
       return;
     }
-    await api<{ deleted: boolean }>(`/resumes/${selectedResume}`, { method: "DELETE" });
-    setSelectedResume("");
-    setReport(null);
-    setPrepReport(null);
-    setResumeExport(null);
-    setResumeOptimization(null);
-    setBrowserAssist(null);
-    await refresh();
+    setResumeDeleteBusy(true);
+    try {
+      await api<{ deleted: boolean }>(`/resumes/${selectedResume}`, { method: "DELETE" });
+      setSelectedResume(nextResume?.id || "");
+      setResumeName(nextResume?.name || "My Resume");
+      setResumeText(nextResume?.raw_text || "");
+      setResumeAnalysis(null);
+      setResumeSavedNotice("当前简历已删除。共用同一原文的其他简历记录和文件不会受影响。");
+      setReport(null);
+      setPrepReport(null);
+      setResumeExport(null);
+      setResumeOptimization(null);
+      setBrowserAssist(null);
+      await refresh();
+    } finally {
+      setResumeDeleteBusy(false);
+    }
   }
 
   async function loadResumeVersions() {
@@ -1304,18 +1390,22 @@ function App() {
   }
 
   async function suggestSearchDirections() {
-    if (!selectedResume) return;
+    if (!selectedResume) return 0;
     setDirectionBusy("suggest"); setError("");
     try {
       const result = await api<{ items: DirectionSuggestion[] }>("/search-agent/direction-suggestions", {
         method: "POST", body: JSON.stringify({ resume_id: selectedResume, target_id: activeDirectionId || null }),
       });
       setDirectionSuggestions(result.items);
+      return result.items.length;
     } finally { setDirectionBusy(""); }
   }
 
   function acceptDirectionSuggestion(item: DirectionSuggestion) {
-    if (item.kind === "role") setTargetRoleAliases(splitValues(`${targetRoleAliases},${item.value}`).filter((value, index, all) => all.indexOf(value) === index).join(", "));
+    if (item.kind === "role" && !splitValues(targetRoles).length) {
+      setTargetRoles(item.value);
+      if (!targetName || targetName === "新的求职方向") setTargetName(item.value);
+    } else if (item.kind === "role") setTargetRoleAliases(splitValues(`${targetRoleAliases},${item.value}`).filter((value, index, all) => all.indexOf(value) === index).join(", "));
     else setTargetSuggested(splitValues(`${targetSuggested},${item.value}`).filter((value, index, all) => all.indexOf(value) === index).join(", "));
     setDirectionSuggestions(items => items.filter(candidate => candidate !== item));
   }
@@ -1688,6 +1778,25 @@ function App() {
   }
 
   const waitingBrowserCount = browserTasks.filter((task) => task.status === "waiting_user" || task.status === "ready").length;
+  const currentResume = resumeAnalysis?.resume.id === selectedResume
+    ? resumeAnalysis.resume
+    : resumes.find(item => item.id === selectedResume) || null;
+  const currentResumeAnalysis: ResumeAnalysis | null = resumeAnalysis?.resume.id === selectedResume
+    ? resumeAnalysis
+    : currentResume ? {
+      resume: currentResume,
+      summary: String(currentResume.profile.analysis_summary || `已从“${currentResume.name}”识别出一版本地求职画像，请确认后再用于匹配。`),
+      skills: currentResume.profile.skills || [],
+      education: currentResume.profile.education || [],
+      experience_highlights: Array.isArray(currentResume.profile.experience_highlights) ? currentResume.profile.experience_highlights as string[] : [],
+      experience_groups: Array.isArray(currentResume.profile.experience_groups) ? currentResume.profile.experience_groups as ResumeExperienceGroup[] : [],
+      direction_candidates: Array.isArray(currentResume.profile.direction_candidates) ? currentResume.profile.direction_candidates as string[] : [],
+      ai_enhanced: currentResume.profile.ai_enhanced === true,
+      analysis_reason: typeof currentResume.profile.analysis_reason === "string" ? currentResume.profile.analysis_reason : null,
+    } : null;
+  const pendingResumeFacts = currentResumeAnalysis?.resume.facts.filter(item => item.status === "inferred") || [];
+  const reviewedResumeFacts = currentResumeAnalysis?.resume.facts.filter(item => item.status !== "inferred")
+    .sort((left, right) => Number(right.status === "confirmed") - Number(left.status === "confirmed")) || [];
   const applicationContextJob = jobs.find(item => item.id === (selectedApplication?.job_post_id || selectedJob));
   const applicationContextResume = resumes.find(item => item.id === (selectedApplication?.resume_id || selectedResume));
   const applicationStage = selectedApplication?.status || applicationStatus;
@@ -1765,7 +1874,7 @@ function App() {
           };
           setters[field]?.(value);
         }}
-        onSuggest={() => suggestSearchDirections().catch(err => setError(String(err)))}
+        onSuggest={suggestSearchDirections}
         onAccept={acceptDirectionSuggestion}
         onDismiss={(item) => setDirectionSuggestions(items => items.filter(candidate => candidate !== item))}
         onSave={() => createSearchTarget().catch(err => setError(String(err)))}
@@ -1846,81 +1955,60 @@ function App() {
           </button>
         </div>}
 
-        {activeView === "resume" && <div className="panel">
-          <h2>简历与事实</h2>
-          <label>
-            简历名称
-            <input value={resumeName} onChange={(e: any) => setResumeName(e.target.value)} />
-          </label>
-          <label>
-            简历文本
-            <textarea value={resumeText} onChange={(e: any) => setResumeText(e.target.value)} />
-          </label>
-          <button onClick={() => importResume().catch((err) => setError(String(err)))} disabled={!resumeText.trim()}>
-            保存简历
-          </button>
-          <button className="secondary-button danger-button" onClick={() => deleteSelectedResume().catch((err) => setError(String(err)))} disabled={!selectedResume}>
-            删除当前简历
-          </button>
-          <button className="secondary-button" onClick={() => loadResumeVersions().catch((err) => setError(String(err)))} disabled={!selectedResume}>
-            Versions
-          </button>
-          <button className="secondary-button" onClick={() => loadResumeVersionDiff().catch((err) => setError(String(err)))} disabled={!selectedResume}>
-            Diff latest versions
-          </button>
-          {resumeVersionDiff && (
-            <div className="report-block">
-              <h3>Resume version diff</h3>
-              <p className="muted">
-                {resumeVersionDiff.from_summary} / {resumeVersionDiff.to_summary}
-              </p>
-              <p className="muted">
-                Added {resumeVersionDiff.fact_change_counts.added ?? 0} / Removed {resumeVersionDiff.fact_change_counts.removed ?? 0} / Changed{" "}
-                {resumeVersionDiff.fact_change_counts.changed ?? 0}
-              </p>
-              {resumeVersionDiff.profile_changes.map((item) => (
-                <p className="muted compact-item" key={item.field}>
-                  profile {item.field}: {String(item.before ?? "")} -&gt; {String(item.after ?? "")}
-                </p>
-              ))}
-              {resumeVersionDiff.fact_changes.map((item) => (
-                <p className="muted compact-item" key={`${item.change_type}-${item.fact_type}-${item.value}`}>
-                  {item.change_type} / {item.fact_type} / {item.value}
-                  {item.change_type === "changed" &&
-                    ` / ${String(item.before?.status ?? "")} -> ${String(item.after?.status ?? "")}`}
-                </p>
-              ))}
-            </div>
-          )}
-          {resumeVersions.map((version) => (
-            <p className="muted compact-item" key={version.id}>
-              {version.created_at} · {version.version_type} · {version.summary} · facts {version.facts.length}
-            </p>
-          ))}
-          <div className="divider" />
-          <h3>Resume facts</h3>
-          <div className="filter-grid">
-            <select value={factType} onChange={(e: any) => setFactType(e.target.value)}>
-              <option value="skill">Skill</option>
-              <option value="experience">Experience</option>
-              <option value="education">Education</option>
-            </select>
-            <input value={factValue} onChange={(e: any) => setFactValue(e.target.value)} placeholder="fact value" />
-            <select value={factStatus} onChange={(e: any) => setFactStatus(e.target.value)}>
-              <option value="confirmed">Confirmed</option>
-              <option value="inferred">Inferred</option>
-              <option value="denied">Denied</option>
-            </select>
-            <input value={factNote} onChange={(e: any) => setFactNote(e.target.value)} placeholder="note" />
-            <button className="secondary-button" onClick={() => saveResumeFact().catch((err) => setError(String(err)))} disabled={!selectedResume || !factValue.trim()}>
-              Save fact
-            </button>
+        {activeView === "resume" && <div className="panel panel-wide resume-workbench">
+          <header className="resume-workbench-head">
+            <div><span className="eyebrow">从原文到可控求职画像</span><h2>简历体检单</h2><p>系统先识别，最后由你确认。未确认或已否认的信息不会被当作可以直接使用的简历事实。</p></div>
+            <div className="resume-stage-track" aria-label="简历处理步骤"><span className={currentResume ? "done" : "active"}>1 导入</span><span className={currentResumeAnalysis ? "done" : ""}>2 检查识别</span><span className={directionSuggestions.length ? "active" : ""}>3 确认方向</span></div>
+          </header>
+
+          <div className="resume-workbench-grid">
+            <section className="resume-import-sheet">
+              <div className="sheet-title"><span>01</span><div><strong>导入一份简历</strong><small>粘贴后会保存原文，并立即生成首轮画像。</small></div></div>
+              {resumes.length > 0 && <label>当前查看<select value={selectedResume} onChange={(event) => { const next = resumes.find(item => item.id === event.target.value); setSelectedResume(event.target.value); setResumeAnalysis(null); if (next) { setResumeName(next.name); setResumeText(next.raw_text); } }}><option value="">请选择简历</option>{resumes.map(item => <option key={item.id} value={item.id}>{item.name} · 已确认 {item.facts.filter(fact => fact.status === "confirmed").length} 项 · {new Date(item.updated_at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</option>)}</select><small>同名简历可通过确认数量和更新时间区分；重复保存相同内容不会再新增副本。</small></label>}
+              <label>简历名称<input value={resumeName} onChange={(e: any) => setResumeName(e.target.value)} placeholder="例如：2026 后端开发简历" /></label>
+              <label>简历原文<textarea value={resumeText} onChange={(e: any) => setResumeText(e.target.value)} placeholder="粘贴完整简历。保存后文本会保留在这里，方便核对。" /></label>
+              <button onClick={() => importResume().catch((err) => setError(String(err)))} disabled={!resumeText.trim() || resumeImportBusy}>{resumeImportBusy ? "正在保存并分析…" : "保存并分析简历"}</button>
+              {selectedResume && <button className="secondary-button resume-reanalyze" onClick={() => analyzeSelectedResume().catch((err) => setError(String(err)))} disabled={resumeImportBusy}>{resumeImportBusy ? "正在分析…" : "重新分析当前简历"}</button>}
+              {resumeSavedNotice && <p className="resume-success">✓ {resumeSavedNotice}</p>}
+              <p className="resume-privacy-note">没有配置 AI Key 时使用本地规则；配置且授权后才会把简历发给你选择的模型厂商增强分析。</p>
+            </section>
+
+            <section className="resume-analysis-sheet">
+              <div className="sheet-title"><span>02</span><div><strong>检查系统识别结果</strong><small>“推测”只代表系统识别到，点击确认后才成为可靠事实。</small></div></div>
+              {currentResumeAnalysis ? <>
+                <div className="analysis-summary"><div><span>{currentResumeAnalysis.ai_enhanced ? "AI 增强分析" : "本地首轮分析"}</span><strong>{currentResumeAnalysis.resume.name}</strong></div><p>{currentResumeAnalysis.summary}</p></div>
+                <div className="analysis-clusters">
+                  <div><span>识别技能</span><p>{currentResumeAnalysis.skills.length ? currentResumeAnalysis.skills.join(" · ") : "暂未识别，请在下方手动补充。"}</p></div>
+                  <div><span>教育线索</span><p>{currentResumeAnalysis.education.length ? currentResumeAnalysis.education.join(" · ") : "暂未识别"}</p></div>
+                  <div><span>候选方向</span><p>{currentResumeAnalysis.direction_candidates.length ? currentResumeAnalysis.direction_candidates.join(" · ") : "保存后可结合技能继续生成"}</p></div>
+                </div>
+                {currentResumeAnalysis.experience_groups.length > 0 && <section className="experience-groups">
+                  <header><strong>经历按归属合并</strong><small>同一公司、实习或项目只生成一个确认项</small></header>
+                  {currentResumeAnalysis.experience_groups.map((group, index) => <article key={`${group.title}-${index}`}>
+                    <div><span>{group.kind === "project" ? "项目" : group.kind === "internship" ? "实习" : group.kind === "campus" ? "校园" : "经历"}</span><strong>{group.title}</strong>{group.period && <small>{group.period}</small>}</div>
+                    <ul>{group.highlights.map((highlight, itemIndex) => <li key={itemIndex}>{highlight}</li>)}</ul>
+                  </article>)}
+                </section>}
+                <div className="recognized-facts">
+                  <header><strong>待你确认的事实</strong><small>{pendingResumeFacts.length} 项待确认</small></header>
+                  {pendingResumeFacts.map(fact => <article key={fact.id} className={fact.status}>
+                    <div><span>{factTypeLabel(fact.fact_type)}</span><strong>{fact.value}</strong><small>系统推测</small></div>
+                    <div><button className="secondary-button" disabled={fact.status === "confirmed"} onClick={() => updateRecognizedFact(fact, "confirmed").catch(err => setError(String(err)))}>确认</button><button className="text-button" disabled={fact.status === "denied"} onClick={() => updateRecognizedFact(fact, "denied").catch(err => setError(String(err)))}>不准确</button></div>
+                  </article>)}
+                  {!pendingResumeFacts.length && <p className="review-complete">✓ 待确认项已处理完。确认过和标记不使用的内容收在下方。</p>}
+                </div>
+                {reviewedResumeFacts.length > 0 && <details className="reviewed-facts">
+                  <summary><span><strong>已处理的事实</strong><small>{reviewedResumeFacts.filter(item => item.status === "confirmed").length} 项已确认 · {reviewedResumeFacts.filter(item => item.status === "denied").length} 项不使用</small></span><em>展开查看</em></summary>
+                  <div>{reviewedResumeFacts.map(fact => <article key={fact.id} className={fact.status}><div><span>{factTypeLabel(fact.fact_type)}</span><strong>{fact.value}</strong><small>{fact.status === "confirmed" ? "已确认" : "不使用"}</small></div><div><button className="text-button" onClick={() => updateRecognizedFact(fact, fact.status === "confirmed" ? "denied" : "confirmed").catch(err => setError(String(err)))}>{fact.status === "confirmed" ? "改为不使用" : "恢复并确认"}</button></div></article>)}</div>
+                </details>}
+                <div className="direction-handoff"><div><span>03</span><p><strong>下一步：确认求职方向</strong>已准备 {directionSuggestions.length || currentResumeAnalysis.direction_candidates.length} 个候选方向或关键词，进入方向页后可以逐项接受或修改。</p></div><button onClick={() => navigate("directions")}>查看候选方向 →</button></div>
+              </> : <div className="analysis-empty"><strong>保存后，结果会留在这里</strong><p>你会看到技能、学历、经历线索、候选岗位方向，以及每条事实的确认按钮。</p></div>}
+
+              <details className="manual-fact-editor"><summary>手动补充或修正一项事实</summary><div className="filter-grid"><select value={factType} onChange={(e: any) => setFactType(e.target.value)}><option value="skill">技能</option><option value="experience">经历</option><option value="education">教育</option></select><input value={factValue} onChange={(e: any) => setFactValue(e.target.value)} placeholder="例如：FastAPI" /><select value={factStatus} onChange={(e: any) => setFactStatus(e.target.value)}><option value="confirmed">确认可用</option><option value="inferred">暂待确认</option><option value="denied">明确不使用</option></select><input value={factNote} onChange={(e: any) => setFactNote(e.target.value)} placeholder="可选说明" /><button className="secondary-button" onClick={() => saveResumeFact().catch((err) => setError(String(err)))} disabled={!selectedResume || !factValue.trim()}>保存事实</button></div></details>
+
+              {selectedResume && <details className="resume-maintenance"><summary>版本与删除</summary><div className="button-row"><button className="secondary-button" onClick={() => loadResumeVersions().catch((err) => setError(String(err)))}>查看版本</button><button className="secondary-button" onClick={() => loadResumeVersionDiff().catch((err) => setError(String(err)))}>比较最近版本</button><button className="secondary-button danger-button" disabled={resumeDeleteBusy} onClick={() => deleteSelectedResume().catch((err) => setError(String(err)))}>{resumeDeleteBusy ? "正在删除…" : "删除当前简历"}</button></div>{resumeVersions.map(version => <p className="muted compact-item" key={version.id}>{version.created_at} · {version.summary} · {version.facts.length} 项事实</p>)}</details>}
+            </section>
           </div>
-          {resumes.find((resume) => resume.id === selectedResume)?.facts.map((fact) => (
-            <p className="muted" key={fact.id}>
-              {fact.status} · {fact.fact_type} · {fact.value}
-            </p>
-          ))}
         </div>}
       </section>}
 
@@ -2720,6 +2808,10 @@ function applicationStageName(status: string) {
     draft: "准备材料", ready: "可以投递", applied: "已投递",
     written_test: "笔试", interview: "面试", offer: "Offer",
   } as Record<string, string>)[status] || status;
+}
+
+function factTypeLabel(value: string) {
+  return ({ skill: "技能", education: "教育", experience: "经历" } as Record<string, string>)[value] || value;
 }
 
 createRoot(document.getElementById("root")!).render(<App />);

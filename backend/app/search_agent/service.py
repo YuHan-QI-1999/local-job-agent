@@ -224,7 +224,14 @@ def suggest_directions(payload: DirectionSuggestionRequest) -> DirectionSuggesti
 
     if resume:
         profile_skills = [str(item).strip() for item in resume.profile.get("skills", []) if str(item).strip()]
+        profile_directions = [str(item).strip() for item in resume.profile.get("direction_candidates", []) if str(item).strip()]
         resume_text = f"{resume.target_direction or ''} {resume.raw_text}".lower()
+        for role in profile_directions[:8]:
+            if role not in existing:
+                items.append(DirectionSuggestion(
+                    value=role, kind="role", source="resume", confidence=0.84,
+                    reason="这是简历分析阶段生成的候选岗位方向，仍需由你确认。",
+                ))
         role_rules = (
             ("后端开发", ("java", "spring", "python", "django", "flask", "go", "redis", "mysql")),
             ("前端开发", ("react", "vue", "typescript", "javascript", "前端")),

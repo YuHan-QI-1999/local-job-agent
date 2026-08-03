@@ -44,6 +44,25 @@ class ResumeListResponse(BaseModel):
     items: list[ResumeResponse]
 
 
+class ResumeExperienceGroup(BaseModel):
+    title: str
+    kind: str = "experience"
+    period: str | None = None
+    highlights: list[str] = []
+
+
+class ResumeAnalysisResponse(BaseModel):
+    resume: ResumeResponse
+    summary: str
+    skills: list[str] = []
+    education: list[str] = []
+    experience_highlights: list[str] = []
+    experience_groups: list[ResumeExperienceGroup] = []
+    direction_candidates: list[str] = []
+    ai_enhanced: bool = False
+    analysis_reason: str | None = None
+
+
 class ResumeFactListResponse(BaseModel):
     items: list[ResumeFactResponse]
 

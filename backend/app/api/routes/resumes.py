@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
-from app.resumes.service import delete_resume, get_resume, get_resume_version_diff, import_resume, list_resume_facts, list_resume_versions, list_resumes, upsert_resume_fact
-from app.schemas.resumes import ResumeDeleteResponse, ResumeFactListResponse, ResumeFactResponse, ResumeFactUpsertRequest, ResumeImportRequest, ResumeListResponse, ResumeResponse, ResumeVersionDiffResponse, ResumeVersionListResponse
+from app.resumes.service import analyze_resume, delete_resume, get_resume, get_resume_version_diff, import_resume, list_resume_facts, list_resume_versions, list_resumes, upsert_resume_fact
+from app.schemas.resumes import ResumeAnalysisResponse, ResumeDeleteResponse, ResumeFactListResponse, ResumeFactResponse, ResumeFactUpsertRequest, ResumeImportRequest, ResumeListResponse, ResumeResponse, ResumeVersionDiffResponse, ResumeVersionListResponse
 
 router = APIRouter(prefix="/resumes", tags=["resumes"])
 
@@ -22,6 +22,14 @@ def list_resume_items() -> ResumeListResponse:
 def get_resume_item(resume_id: str) -> ResumeResponse:
     try:
         return get_resume(resume_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Resume not found") from exc
+
+
+@router.post("/{resume_id}/analyze", response_model=ResumeAnalysisResponse)
+def analyze_resume_item(resume_id: str) -> ResumeAnalysisResponse:
+    try:
+        return analyze_resume(resume_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Resume not found") from exc
 

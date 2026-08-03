@@ -13,7 +13,7 @@ type Suggestion = {
 
 type Props = {
   directions: Direction[];
-  resumes: { id: string; name: string }[];
+  resumes: { id: string; name: string; updated_at: string; facts: { status: string }[] }[];
   activeId: string;
   selectedResumeId: string;
   draft: Record<string, string>;
@@ -25,7 +25,7 @@ type Props = {
   onNew: () => void;
   onResume: (id: string) => void;
   onDraft: (field: string, value: string) => void;
-  onSuggest: () => void;
+  onSuggest: () => Promise<number>;
   onAccept: (item: Suggestion) => void;
   onDismiss: (item: Suggestion) => void;
   onSave: () => void;
@@ -43,6 +43,7 @@ const modeCopy = {
 
 export function DirectionsPage(props: Props) {
   const [duty, setDuty] = useState({ enabled: false, run_time_local: "09:00", include_public_search: true, include_platform_search: true });
+  const [suggestionNotice, setSuggestionNotice] = useState("");
   useEffect(() => {
     setDuty(props.automation ? {
       enabled: props.automation.enabled, run_time_local: props.automation.run_time_local,
@@ -52,6 +53,17 @@ export function DirectionsPage(props: Props) {
   }, [props.activeId, props.automation?.updated_at]);
   const csv = (value: string) => value.split(/[,，\n]/).map(item => item.trim()).filter(Boolean);
   const sourceCopy = { resume: "来自简历", market: "来自岗位市场", existing_target: "已有方向" };
+  const resumeLabel = (item: Props["resumes"][number]) => `${item.name} · 已确认 ${item.facts.filter(fact => fact.status === "confirmed").length} 项 · ${new Date(item.updated_at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`;
+  const requestSuggestions = async () => {
+    setSuggestionNotice("正在读取简历画像并生成候选方向…");
+    try {
+      const count = await props.onSuggest();
+      setSuggestionNotice(count > 0 ? `已生成 ${count} 条候选建议，下面可以逐项加入或忽略。` : "没有新的建议：这份简历能识别出的方向可能已经加入当前设置，你仍可以直接修改核心岗位词。");
+      if (count > 0) window.setTimeout(() => document.getElementById("direction-suggestions")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+    } catch (error) {
+      setSuggestionNotice(`生成失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
 
   return (
     <div className="directions-page page-enter">
@@ -66,6 +78,15 @@ export function DirectionsPage(props: Props) {
           <button onClick={props.onStart} disabled={!props.activeId || props.busy === "run"}>{props.busy === "run" ? "正在安排…" : "开始找岗"}</button>
         </div>
       </header>
+
+      <section className="direction-onboarding">
+        <div><span>1</span><p><strong>选择分析过的简历</strong>{props.resumes.length ? "系统只会基于这份简历提出候选方向，不会替你保存。" : "还没有简历。先导入并检查识别结果，再回来确认方向。"}</p></div>
+        <div><span>2</span><p><strong>生成候选方向</strong>岗位名称和扩展关键词会标明来自简历还是本地岗位市场。</p></div>
+        <div><span>3</span><p><strong>你来确认和修改</strong>至少确认一个核心岗位词，才能保存并开始找岗。</p></div>
+        <aside>
+          {props.resumes.length ? <><select value={props.selectedResumeId} onChange={event => { props.onResume(event.target.value); setSuggestionNotice(""); }}><option value="">选择简历</option>{props.resumes.map(item => <option key={item.id} value={item.id}>{resumeLabel(item)}</option>)}</select><button onClick={() => requestSuggestions()} disabled={!props.selectedResumeId || props.busy === "suggest"}>{props.busy === "suggest" ? "正在分析…" : "从简历生成建议"}</button>{suggestionNotice && <p className="direction-suggestion-notice" role="status">{suggestionNotice}</p>}</> : <button onClick={props.onNavigateResume}>先导入并分析简历 →</button>}
+        </aside>
+      </section>
 
       <div className="direction-layout">
         <aside className="direction-list">
@@ -149,15 +170,15 @@ export function DirectionsPage(props: Props) {
             <p className="local-duty-note">提醒通过浏览器的本机通知显示，需你主动授权；没有第三方服务器，也不会把通知内容发到外部。</p>
           </section>
 
-          <section className="direction-block suggestion-block">
+          <section className="direction-block suggestion-block" id="direction-suggestions">
             <div className="direction-block-head">
               <div><span>系统只建议，不替你决定</span><h2>从简历和岗位市场找更多表达</h2></div>
               <div className="suggestion-actions">
                 <select value={props.selectedResumeId} onChange={event => props.onResume(event.target.value)}>
                   <option value="">选择一份简历</option>
-                  {props.resumes.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                  {props.resumes.map(item => <option key={item.id} value={item.id}>{resumeLabel(item)}</option>)}
                 </select>
-                {props.resumes.length ? <button className="secondary-button" onClick={props.onSuggest} disabled={!props.selectedResumeId || props.busy === "suggest"}>{props.busy === "suggest" ? "分析中…" : "生成建议"}</button> : <button className="secondary-button" onClick={props.onNavigateResume}>先导入简历</button>}
+                {props.resumes.length ? <button className="secondary-button" onClick={() => requestSuggestions()} disabled={!props.selectedResumeId || props.busy === "suggest"}>{props.busy === "suggest" ? "分析中…" : "生成建议"}</button> : <button className="secondary-button" onClick={props.onNavigateResume}>先导入简历</button>}
               </div>
             </div>
             <div className="suggestion-list">
@@ -167,7 +188,7 @@ export function DirectionsPage(props: Props) {
                   <div><button onClick={() => props.onAccept(item)}>加入</button><button className="text-button" onClick={() => props.onDismiss(item)}>忽略</button></div>
                 </article>
               ))}
-              {!props.suggestions.length && <div className="suggestion-empty">选择简历后生成建议。没有 AI Key 也可以使用本地规则完成初步推荐。</div>}
+              {!props.suggestions.length && <div className="suggestion-empty">{suggestionNotice || "选择简历后生成建议。没有 AI Key 也可以使用本地规则完成初步推荐。"}</div>}
             </div>
           </section>
 

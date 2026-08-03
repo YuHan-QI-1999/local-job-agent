@@ -35,7 +35,7 @@ from app.preparation.service import create_preparation_report
 from app.schemas.applications import ApplicationCreateRequest, ApplicationEventCreateRequest, ApplicationEventUpdateRequest, ApplicationUpdateRequest, ResumeOptimizationApplyRequest
 from app.rag.answer import evidence_search_answer
 from app.rag.settings import ensure_default_rag_settings, rebuild_default_rag_index, update_rag_settings
-from app.resumes.service import delete_resume, get_resume, get_resume_version_diff, import_resume, list_resume_facts, list_resume_versions, upsert_resume_fact
+from app.resumes.service import analyze_resume, delete_resume, get_resume, get_resume_version_diff, import_resume, list_resume_facts, list_resume_versions, upsert_resume_fact
 from app.schemas.evidence import TextImportRequest
 from app.schemas.model_settings import ModelSettingsUpdate
 from app.schemas.memory import MemoryUpdateRequest, MemoryUpsertRequest
@@ -135,6 +135,71 @@ def test_user_controls_direction_and_resume_suggestions_stay_optional() -> None:
     assert target.search_mode == "balanced"
     assert any(item.source == "resume" for item in suggestions.items)
     assert all(item.value not in target.roles for item in suggestions.items)
+
+
+def test_resume_analysis_builds_reviewable_facts_and_direction_candidates() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    resume = import_resume(ResumeImportRequest(
+        name="后端测试简历",
+        text="""本科，使用 Python、FastAPI、Redis 和 MySQL。
+工作经历
+星河科技有限公司｜后端实习生｜2024.06-2024.09
+- 负责使用 FastAPI 开发后端接口
+- 优化 Redis 缓存并参与 MySQL 数据表设计
+项目经历
+校园问答项目｜2024.10-2025.01
+- 完成 RAG 检索流程搭建
+- 设计问题召回效果评测""",
+    ))
+    repeated = import_resume(ResumeImportRequest(
+        name="后端测试简历",
+        text=resume.raw_text,
+    ))
+
+    analysis = analyze_resume(resume.id)
+
+    assert repeated.id == resume.id
+    assert analysis.ai_enhanced is False
+    assert analysis.analysis_reason == "remote_resume_permission_not_granted"
+    assert "Python" in analysis.skills
+    assert "本科" in analysis.education
+    assert "后端开发" in analysis.direction_candidates
+    assert "大模型应用开发" in analysis.direction_candidates
+    assert len(analysis.experience_groups) == 2
+    assert analysis.experience_groups[0].title.startswith("星河科技有限公司")
+    assert len(analysis.experience_groups[0].highlights) == 2
+    assert len([item for item in analysis.resume.facts if item.fact_type == "experience" and item.status == "inferred"]) == 2
+    assert any(item.fact_type == "skill" and item.value == "Python" and item.status == "inferred" for item in analysis.resume.facts)
+    assert any(item.fact_type == "education" and item.value == "本科" and item.status == "inferred" for item in analysis.resume.facts)
+
+
+def test_deleting_one_of_two_resumes_with_shared_source_keeps_the_other_readable() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    shared_text = "Python backend engineer with Redis experience."
+    first = import_resume(ResumeImportRequest(name="共享原文 A", text=shared_text))
+    second = import_resume(ResumeImportRequest(name="共享原文 B", text=shared_text))
+    conn = get_connection()
+    try:
+        artifact_rows = conn.execute("SELECT id, raw_text_path FROM raw_artifacts WHERE id IN (SELECT artifact_id FROM resumes WHERE id IN (?, ?))", (first.id, second.id)).fetchall()
+        assert len(artifact_rows) == 1
+        shared_path = Path(artifact_rows[0]["raw_text_path"])
+    finally:
+        conn.close()
+
+    first_delete = delete_resume(first.id)
+
+    assert first_delete.removed_files == []
+    assert get_resume(second.id).raw_text == shared_text
+    assert shared_path.exists()
+
+    second_delete = delete_resume(second.id)
+
+    assert second_delete.removed_files
+    assert not shared_path.exists()
 
 
 def test_daily_search_run_wraps_internal_plan_and_keeps_search_terms_visible() -> None:

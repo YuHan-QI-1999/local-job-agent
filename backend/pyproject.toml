@@ -14,6 +14,10 @@ dependencies = [
 [project.scripts]
 local-job-agent-worker = "app.tasks.worker:main"
 
+[tool.setuptools.packages.find]
+include = ["app*"]
+exclude = ["data*", "tests*"]
+
 [project.optional-dependencies]
 pdf = [
   "pypdf>=5.0.0",
