@@ -26,7 +26,7 @@ from app.evidence.service import delete_evidence, get_evidence_item, get_evidenc
 from app.evidence.structured_import import import_structured_evidence_file
 from app.applications.service import apply_resume_optimization, create_application, create_application_event, generate_application_materials, generate_browser_assist, generate_resume_export, generate_resume_optimization, list_application_events, update_application, update_application_event
 from app.interview.service import create_interview_report_from_evidence, list_interview_reports
-from app.jobs.service import list_job_versions, list_jobs, parse_evidence_as_job, update_job_review_status
+from app.jobs.service import clear_all_jobs, list_job_versions, list_jobs, parse_evidence_as_job, update_job_review_status
 from app.jobs.recommendations import list_recommendations
 from app.jobs.parser import parse_job_text
 from app.matching.service import analyze_match
@@ -45,10 +45,11 @@ from app.schemas.tasks import CompanyCareerTaskRequest, JobBoardSearchTaskReques
 from app.settings.model_settings import ensure_default_model_settings, update_default_model_settings
 from app.tasks.service import create_article_url_batch_task, create_company_career_task, create_interview_source_batch_task, create_job_board_batch_task, create_job_board_search_task, create_url_batch_task, get_task, recover_unfinished_tasks, rerun_task, run_url_batch_task
 from app.tasks.worker import run_worker_once
-from app.schemas.search_agent import DailySearchRunCreateRequest, DirectionSuggestionRequest, JobSearchTargetUpsert, SearchPlanCreateRequest, TargetCompanyUpsert
+from app.schemas.search_agent import CompanyDiscoveryRequest, DailySearchRunCreateRequest, DirectionSuggestionRequest, JobSearchTargetUpsert, SearchIntentRequest, SearchPlanCreateRequest, TargetCompanyUpsert
 from app.schemas.automation import AutomationPolicyUpsert
 from app.automation.service import run_due_automation_once, upsert_policy
-from app.search_agent.service import create_daily_search_run, create_plan, execute_daily_search_run, execute_plan, get_daily_search_run, get_plan, list_action_inbox, preview_search_terms, suggest_directions, upsert_company, upsert_target
+from app.search_agent.service import create_daily_search_run, create_plan, discover_companies, execute_daily_search_run, execute_plan, get_daily_search_run, get_plan, list_action_inbox, list_companies, preview_search_terms, suggest_directions, upsert_company, upsert_target
+from app.search_agent.intent import analyze_search_intent
 from app.tasks.repository import SearchTaskRepository
 from app.connectors.http_safety import validate_public_http_url
 from app.connectors.web_job_search import WebJobSearchConnector
@@ -175,6 +176,32 @@ def test_resume_analysis_builds_reviewable_facts_and_direction_candidates() -> N
     assert len([item for item in analysis.resume.facts if item.fact_type == "experience" and item.status == "inferred"]) == 2
     assert any(item.fact_type == "skill" and item.value == "Python" and item.status == "inferred" for item in analysis.resume.facts)
     assert any(item.fact_type == "education" and item.value == "本科" and item.status == "inferred" for item in analysis.resume.facts)
+
+
+def test_company_discovery_builds_direction_scoped_company_table_and_five_job_steps() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(
+        name="互联网中厂后端",
+        preference_text="想去上海或杭州的互联网中厂，做 Java 后端开发",
+        roles=["Java 后端开发"], cities=["上海", "杭州"], industries=["互联网"],
+        company_sizes=["1000-9999人"], locked_keywords=["Java", "Spring Boot"],
+    ))
+
+    result = discover_companies(CompanyDiscoveryRequest(
+        target_id=target.id, max_companies=6, jobs_per_company=5,
+        search_base_url="http://127.0.0.1:8080", execute_immediately=False,
+    ))
+
+    assert len(result.companies) == 6
+    assert all(company.target_id == target.id for company in result.companies)
+    assert result.companies[0].fit_reason
+    assert list_companies(target.id)[0].fit_score >= list_companies(target.id)[-1].fit_score
+    plan = get_plan(result.plan_id)
+    assert len(plan.steps) == 6
+    assert all(step.query["max_jobs_per_company"] == 5 for step in plan.steps)
+    assert all(step.query["company_id"] for step in plan.steps)
 
 
 def test_deleting_one_of_two_resumes_with_shared_source_keeps_the_other_readable() -> None:
@@ -2178,6 +2205,79 @@ def test_structured_csv_import_creates_interview_reports() -> None:
     assert result.items[0].item_type == "interview_exp"
     assert reports[0].company and "Acme" in reports[0].company
     assert any("Redis" in question for question in reports[0].questions)
+
+
+def test_search_intent_extracts_editable_mainland_job_filters() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    result = analyze_search_intent(SearchIntentRequest(
+        text="想在上海或杭州找 1-3 年经验的后端全职社招岗位，优先中型公司，不考虑外包和销售。"
+    ))
+
+    assert result.roles == ["后端开发"]
+    assert result.cities == ["上海", "杭州"]
+    assert result.experience == "1-3年"
+    assert result.candidate_type == "社招"
+    assert result.job_type == "全职"
+    assert result.company_sizes == ["100-499人", "500-999人"]
+    assert any("外包" in item for item in result.exclude_keywords)
+
+
+def test_recommendations_drop_invalid_and_unrelated_jobs_and_assign_priority() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(
+        name="后端岗位", roles=["后端开发"], cities=["上海"], include_keywords=["Redis"]
+    ))
+    valid = parse_evidence_as_job(import_text_evidence(TextImportRequest(
+        title="后端开发工程师",
+        text="示例科技 后端开发工程师\n上海\n负责后端服务设计与开发，岗位要求 Python、Redis、MySQL，参与系统稳定性和性能优化。",
+        source_type="job_board", item_type="job_post",
+    )).id)
+    parse_evidence_as_job(import_text_evidence(TextImportRequest(
+        title="下载App, 不错过Boss每一条消息",
+        text="下载App, 不错过Boss每一条消息。这里不是岗位详情，只是招聘网站的通用下载提示和导航占位内容。",
+        source_type="job_board", item_type="job_post",
+    )).id)
+    parse_evidence_as_job(import_text_evidence(TextImportRequest(
+        title="销售顾问",
+        text="示例公司 销售顾问\n上海\n负责客户开发、电话沟通、销售转化、维护客户关系并完成每月销售业绩目标。",
+        source_type="job_board", item_type="job_post",
+    )).id)
+
+    result = list_recommendations(target.id)
+
+    assert [item.job.id for item in result.items] == [valid.id]
+    assert result.items[0].priority_rank == 1
+    assert result.items[0].priority_label in {"优先看", "值得看"}
+
+
+def test_clear_all_jobs_removes_job_sources_search_runs_and_platform_tasks() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="清理测试", roles=["后端开发"]))
+    evidence = import_text_evidence(TextImportRequest(
+        title="待清理岗位", text="示例科技 后端开发工程师\n负责后端系统开发，要求 Python Redis MySQL，参与服务设计、测试和上线。",
+        source_type="job_board", item_type="job_post",
+    ))
+    parse_evidence_as_job(evidence.id)
+    create_browser_task(BrowserTaskCreateRequest(platform="boss", mode="condition_form", query={"roles": ["后端开发"]}))
+    create_daily_search_run(DailySearchRunCreateRequest(target_id=target.id, include_public_search=False))
+
+    result = clear_all_jobs()
+
+    assert result.deleted_jobs == 1
+    assert result.deleted_evidence == 1
+    assert result.cancelled_browser_tasks >= 1
+    assert result.cleared_search_runs == 1
+    assert list_jobs() == []
+    assert list_evidence() == []
+    assert list_browser_tasks() == []
+    assert not any(item.kind in {"browser_ready", "browser_action"} for item in list_action_inbox())
 
 
 def test_evidence_raw_and_snapshot_text_are_readable() -> None:

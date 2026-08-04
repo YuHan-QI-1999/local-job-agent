@@ -4,6 +4,8 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 
 from app.schemas.search_agent import (
     ActionInboxItem,
+    CompanyDiscoveryRequest,
+    CompanyDiscoveryResponse,
     DailySearchRunCreateRequest,
     DailySearchRunResponse,
     DirectionSuggestionRequest,
@@ -14,6 +16,8 @@ from app.schemas.search_agent import (
     SearchPlanCreateRequest,
     SearchPlanResponse,
     SearchTermPreviewResponse,
+    SearchIntentRequest,
+    SearchIntentResponse,
     TargetCompanyResponse,
     TargetCompanyUpsert,
 )
@@ -21,6 +25,7 @@ from app.search_agent.service import (
     PLATFORM_CAPABILITIES,
     create_plan,
     create_daily_search_run,
+    discover_companies,
     execute_daily_search_run,
     execute_plan,
     get_plan,
@@ -34,6 +39,7 @@ from app.search_agent.service import (
     upsert_company,
     upsert_target,
 )
+from app.search_agent.intent import analyze_search_intent
 
 
 router = APIRouter(prefix="/search-agent", tags=["search-agent"])
@@ -70,6 +76,11 @@ def direction_suggestions(payload: DirectionSuggestionRequest) -> DirectionSugge
         raise HTTPException(status_code=404, detail=f"Resume or target not found: {exc.args[0]}") from exc
 
 
+@router.post("/intent-preview", response_model=SearchIntentResponse)
+def intent_preview(payload: SearchIntentRequest) -> SearchIntentResponse:
+    return analyze_search_intent(payload)
+
+
 @router.get("/daily-runs", response_model=list[DailySearchRunResponse])
 def daily_runs() -> list[DailySearchRunResponse]:
     return list_daily_search_runs()
@@ -91,8 +102,19 @@ def action_inbox() -> list[ActionInboxItem]:
 
 
 @router.get("/companies", response_model=list[TargetCompanyResponse])
-def companies() -> list[TargetCompanyResponse]:
-    return list_companies()
+def companies(target_id: str | None = None) -> list[TargetCompanyResponse]:
+    return list_companies(target_id)
+
+
+@router.post("/company-discovery", response_model=CompanyDiscoveryResponse)
+def company_discovery(payload: CompanyDiscoveryRequest, background_tasks: BackgroundTasks) -> CompanyDiscoveryResponse:
+    try:
+        result = discover_companies(payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Resume or target not found: {exc.args[0]}") from exc
+    if payload.execute_immediately and result.plan_id:
+        background_tasks.add_task(execute_plan, result.plan_id)
+    return result
 
 
 @router.post("/companies", response_model=TargetCompanyResponse)

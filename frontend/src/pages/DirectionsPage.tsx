@@ -10,6 +10,11 @@ type Suggestion = {
   value: string; kind: "role" | "keyword"; source: "resume" | "market" | "existing_target";
   reason: string; confidence: number;
 };
+type SearchIntent = {
+  summary: string; roles: string[]; cities: string[]; company_sizes: string[];
+  experience?: string | null; candidate_type?: string | null; job_type?: string | null;
+  industries: string[]; include_keywords: string[]; exclude_keywords: string[]; ai_enhanced: boolean;
+};
 
 type Props = {
   directions: Direction[];
@@ -18,6 +23,7 @@ type Props = {
   selectedResumeId: string;
   draft: Record<string, string>;
   suggestions: Suggestion[];
+  intent: SearchIntent | null;
   preview: { queries: string[]; exclude_keywords: string[]; search_mode: string } | null;
   automation: { enabled: boolean; run_time_local: string; include_public_search: boolean; include_platform_search: boolean; last_run_at?: string | null; next_run_at?: string | null; last_status?: string | null; last_error?: string | null; updated_at?: string } | null;
   busy: string;
@@ -25,6 +31,7 @@ type Props = {
   onNew: () => void;
   onResume: (id: string) => void;
   onDraft: (field: string, value: string) => void;
+  onAnalyzeIntent: () => void;
   onSuggest: () => Promise<number>;
   onAccept: (item: Suggestion) => void;
   onDismiss: (item: Suggestion) => void;
@@ -40,6 +47,9 @@ const modeCopy = {
   balanced: ["平衡搜索", "使用核心岗位词和你接受的岗位别名。"],
   explore: ["探索搜索", "额外尝试系统建议的相邻岗位和技能词。"],
 } as const;
+const experienceOptions = ["经验不限", "在校生", "应届生", "1年以内", "1-3年", "3-5年", "5-10年", "10年以上"];
+const candidateTypeOptions = ["", "社招", "校招", "实习"];
+const jobTypeOptions = ["", "全职", "兼职", "实习"];
 
 export function DirectionsPage(props: Props) {
   const [duty, setDuty] = useState({ enabled: false, run_time_local: "09:00", include_public_search: true, include_platform_search: true });
@@ -70,8 +80,8 @@ export function DirectionsPage(props: Props) {
       <header className="direction-hero">
         <div>
           <span className="eyebrow">你决定方向，系统负责找</span>
-          <h1>这次想找什么工作？</h1>
-          <p>核心岗位词不会被系统擅自修改。系统只会提出别名和扩展建议，你可以随时接受、删除或改回严格搜索。</p>
+          <h1>想去什么样的公司，做什么工作？</h1>
+          <p>先告诉 AI 目标公司类型（例如互联网大厂、互联网中厂、AI 创业公司）和岗位方向。核心岗位词不会被系统擅自修改。</p>
         </div>
         <div className="direction-hero-actions">
           <button className="secondary-button" onClick={props.onNew}>新增方向</button>
@@ -102,6 +112,15 @@ export function DirectionsPage(props: Props) {
         </aside>
 
         <main className="direction-editor">
+          <section className="direction-block intent-translator">
+            <div className="direction-block-head"><div><span>先说人话，再检查条件</span><h2>描述你想找的工作</h2></div><span className="control-seal">结果可修改</span></div>
+            <div className="intent-input-row"><label>你想去什么样的公司？希望做什么岗位？<textarea value={props.draft.preferenceText || ""} onChange={event => props.onDraft("preferenceText", event.target.value)} placeholder="例如：想去上海或杭州的互联网中厂，做 1-3 年经验的 Java 后端全职岗位；不考虑外包。" /></label><button onClick={props.onAnalyzeIntent} disabled={!props.draft.preferenceText?.trim() || props.busy === "intent"}>{props.busy === "intent" ? "正在整理…" : "整理成筛选条件"}</button></div>
+            {props.intent && <div className="intent-receipt"><header><span>{props.intent.ai_enhanced ? "AI 已整理" : "本地规则已整理"}</span><p>{props.intent.summary}</p></header><div>{[
+              ["岗位", props.intent.roles], ["地点", props.intent.cities], ["经验", props.intent.experience ? [props.intent.experience] : []],
+              ["求职类型", [props.intent.candidate_type, props.intent.job_type].filter(Boolean) as string[]], ["公司规模", props.intent.company_sizes],
+            ].map(([label, values]) => <section key={String(label)}><small>{label}</small><strong>{(values as string[]).join(" · ") || "未限定"}</strong></section>)}</div><footer>以上内容已填入下方表单；最终以你保存时看到的字段为准。</footer></div>}
+          </section>
+
           <section className="direction-block core-direction-block">
             <div className="direction-block-head"><div><span>由你锁定</span><h2>核心方向</h2></div><span className="control-seal">用户控制</span></div>
             <div className="direction-fields">
@@ -142,10 +161,10 @@ export function DirectionsPage(props: Props) {
             <div className="constraint-grid">
               <label>最低月薪（K）<input type="number" min="0" value={props.draft.salaryMin || ""} onChange={event => props.onDraft("salaryMin", event.target.value)} placeholder="20" /></label>
               <label>最高月薪（K）<input type="number" min="0" value={props.draft.salaryMax || ""} onChange={event => props.onDraft("salaryMax", event.target.value)} placeholder="35" /></label>
-              <label>经验范围<input value={props.draft.experience || ""} onChange={event => props.onDraft("experience", event.target.value)} placeholder="例如：1-3年 / 应届" /></label>
+              <label>工作经验筛选词<select value={props.draft.experience || ""} onChange={event => props.onDraft("experience", event.target.value)}><option value="">不限制</option>{experienceOptions.map(value => <option key={value} value={value}>{value}</option>)}</select><small>与 BOSS 当前页面的常用经验选项同名；扩展会按页面实际可见选项匹配。</small></label>
               <label>本人学历<select value={props.draft.education || ""} onChange={event => props.onDraft("education", event.target.value)}><option value="">不限制</option><option value="大专">大专</option><option value="本科">本科</option><option value="硕士">硕士</option><option value="博士">博士</option></select></label>
-              <label>候选人类型<select value={props.draft.candidateType || "社招"} onChange={event => props.onDraft("candidateType", event.target.value)}><option value="社招">社招</option><option value="校招">校招</option><option value="实习">实习</option><option value="">不限制</option></select></label>
-              <label>工作类型<select value={props.draft.jobType || "全职"} onChange={event => props.onDraft("jobType", event.target.value)}><option value="全职">全职</option><option value="兼职">兼职</option><option value="实习">实习</option><option value="">不限制</option></select></label>
+              <label>求职类型筛选词<select value={props.draft.candidateType || ""} onChange={event => props.onDraft("candidateType", event.target.value)}>{candidateTypeOptions.map(value => <option key={value || "any"} value={value}>{value || "不限制"}</option>)}</select><small>区分社招、校招和实习人群。</small></label>
+              <label>职位性质筛选词<select value={props.draft.jobType || ""} onChange={event => props.onDraft("jobType", event.target.value)}>{jobTypeOptions.map(value => <option key={value || "any"} value={value}>{value || "不限制"}</option>)}</select><small>全职、兼职或实习。</small></label>
               <label>目标行业<input value={props.draft.industries || ""} onChange={event => props.onDraft("industries", event.target.value)} placeholder="互联网，金融科技" /></label>
               <label>公司规模<input value={props.draft.companySizes || ""} onChange={event => props.onDraft("companySizes", event.target.value)} placeholder="100-499人，1000人以上" /></label>
               <label>工作方式<input value={props.draft.workModes || ""} onChange={event => props.onDraft("workModes", event.target.value)} placeholder="现场，混合，远程" /></label>

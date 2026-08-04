@@ -8,9 +8,11 @@ type Props = {
   runs: { id: string; status: string; summary: string; created_at: string }[];
   recentJobs: { id: string; title: string; company?: string | null; city?: string | null }[];
   busy: boolean;
+  refreshedAt: number;
   onNavigate: (view: AppView) => void;
   onStart: (targetId: string) => void;
   onOpenAction: (item: Props["actions"][number]) => void;
+  onRefresh: () => void;
 };
 
 export function DashboardPage(props: Props) {
@@ -40,7 +42,7 @@ export function DashboardPage(props: Props) {
       </section>
 
       <section className="today-queue">
-        <header><div><span className="eyebrow">只把必须的事交给你</span><h2>今日行动</h2></div>{props.actions.length > 0 && <span>{props.actions.length} 项</span>}</header>
+        <header><div><span className="eyebrow">只把必须的事交给你</span><h2>今日行动</h2></div><div className="today-queue-status"><small>更新于 {new Date(props.refreshedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</small>{props.actions.length > 0 && <span>{props.actions.length} 项</span>}<button className="text-button" onClick={props.onRefresh}>立即刷新</button></div></header>
         <div className="action-stack">
           {props.actions.map((item, index) => (
             <article key={item.id} className={item.kind === "browser_action" || item.kind === "browser_ready" || item.kind === "automation_error" ? "urgent" : ""}>

@@ -39,6 +39,7 @@ class CompanyCareerConnector(SourceConnector):
     async def search(self, query: SearchQuery) -> list[SearchResult]:
         start_urls = query.filters.get("start_urls") or []
         max_pages = int(query.filters.get("max_pages", 20))
+        max_results = int(query.filters.get("max_results", max_pages))
         max_depth = int(query.filters.get("max_depth", 2))
         rate_limit_seconds = max(0.2, float(query.filters.get("rate_limit_seconds", 1.0)))
         keywords = normalize_keywords([query.keyword, *query.filters.get("keywords", [])])
@@ -73,7 +74,7 @@ class CompanyCareerConnector(SourceConnector):
                             metadata={"start_url": start_url, "discovered_on": page_url, "depth": depth},
                         )
                     )
-                    if len(results) >= max_pages:
+                    if len(results) >= max_results:
                         return results
                 if queue:
                     time.sleep(rate_limit_seconds)

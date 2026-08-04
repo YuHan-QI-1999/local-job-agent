@@ -12,6 +12,8 @@ from app.connectors.web_job_search import WebJobSearchConnector
 from app.evidence.service import utc_now
 from app.schemas.search_agent import (
     ActionInboxItem,
+    CompanyDiscoveryRequest,
+    CompanyDiscoveryResponse,
     DailySearchRunCreateRequest,
     DailySearchRunResponse,
     DirectionSuggestion,
@@ -27,6 +29,7 @@ from app.schemas.search_agent import (
     TargetCompanyResponse,
     TargetCompanyUpsert,
 )
+from app.search_agent.company_discovery import propose_companies
 from app.jobs.service import list_jobs
 from app.resumes.service import get_resume
 from app.search_agent.repository import SearchAgentRepository
@@ -64,7 +67,7 @@ def upsert_target(payload: JobSearchTargetUpsert, target_id: str | None = None) 
     existing = repo.fetch_one("SELECT created_at FROM job_search_targets WHERE id = ?", (target_id,))
     created_at = existing["created_at"] if existing else now
     values = (
-        target_id, payload.name, _dump(payload.roles), _dump(payload.cities), payload.salary_min_k,
+        target_id, payload.name, payload.preference_text, _dump(payload.roles), _dump(payload.cities), payload.salary_min_k,
         payload.salary_max_k, payload.experience, payload.education, payload.candidate_type, payload.job_type,
         _dump(payload.industries), _dump(payload.company_sizes), _dump(payload.work_modes),
         _dump(payload.include_keywords), _dump(payload.exclude_keywords), _dump(payload.role_aliases),
@@ -74,12 +77,12 @@ def upsert_target(payload: JobSearchTargetUpsert, target_id: str | None = None) 
     repo.execute(
         """
         INSERT INTO job_search_targets
-        (id, name, roles_json, cities_json, salary_min_k, salary_max_k, experience, education,
+        (id, name, preference_text, roles_json, cities_json, salary_min_k, salary_max_k, experience, education,
          candidate_type, job_type, industries_json, company_sizes_json, work_modes_json,
          include_keywords_json, exclude_keywords_json, role_aliases_json, locked_keywords_json,
          suggested_keywords_json, search_mode, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name, roles_json=excluded.roles_json,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name, preference_text=excluded.preference_text, roles_json=excluded.roles_json,
           cities_json=excluded.cities_json, salary_min_k=excluded.salary_min_k,
           salary_max_k=excluded.salary_max_k, experience=excluded.experience,
           education=excluded.education, candidate_type=excluded.candidate_type, job_type=excluded.job_type,
@@ -130,14 +133,19 @@ def upsert_company(payload: TargetCompanyUpsert, company_id: str | None = None) 
     repo.execute(
         """
         INSERT INTO target_companies
-        (id, name, aliases_json, official_url, career_url, target_keywords_json, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name, aliases_json=excluded.aliases_json,
+        (id, target_id, name, aliases_json, official_url, career_url, target_keywords_json,
+         fit_reason, fit_score, discovery_status, career_access, career_url_source, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET target_id=excluded.target_id, name=excluded.name, aliases_json=excluded.aliases_json,
           official_url=excluded.official_url, career_url=excluded.career_url,
-          target_keywords_json=excluded.target_keywords_json, enabled=excluded.enabled, updated_at=excluded.updated_at
+          target_keywords_json=excluded.target_keywords_json, fit_reason=excluded.fit_reason,
+          fit_score=excluded.fit_score, discovery_status=excluded.discovery_status,
+          career_access=excluded.career_access, career_url_source=excluded.career_url_source,
+          enabled=excluded.enabled, updated_at=excluded.updated_at
         """,
-        (company_id, payload.name, _dump(payload.aliases), payload.official_url, payload.career_url,
-         _dump(payload.target_keywords), int(payload.enabled), created_at, now),
+        (company_id, payload.target_id, payload.name, _dump(payload.aliases), payload.official_url, payload.career_url,
+         _dump(payload.target_keywords), payload.fit_reason, payload.fit_score, payload.discovery_status,
+         payload.career_access, payload.career_url_source, int(payload.enabled), created_at, now),
     )
     return get_company(company_id)
 
@@ -149,8 +157,53 @@ def get_company(company_id: str) -> TargetCompanyResponse:
     return _company_from_row(row)
 
 
-def list_companies() -> list[TargetCompanyResponse]:
-    return [_company_from_row(row) for row in repo.fetch_all("SELECT * FROM target_companies ORDER BY name")]
+def list_companies(target_id: str | None = None) -> list[TargetCompanyResponse]:
+    if target_id:
+        rows = repo.fetch_all(
+            "SELECT * FROM target_companies WHERE target_id=? AND enabled=1 ORDER BY fit_score DESC, name", (target_id,)
+        )
+    else:
+        rows = repo.fetch_all("SELECT * FROM target_companies WHERE enabled=1 ORDER BY fit_score DESC, name")
+    return [_company_from_row(row) for row in rows]
+
+
+def discover_companies(payload: CompanyDiscoveryRequest) -> CompanyDiscoveryResponse:
+    target = get_target(payload.target_id)
+    candidates, ai_enhanced, analysis_reason = propose_companies(target, payload.resume_id, payload.max_companies)
+    repo.execute("UPDATE target_companies SET enabled=0, updated_at=? WHERE target_id=?", (utc_now(), target.id))
+    companies: list[TargetCompanyResponse] = []
+    for candidate in candidates:
+        existing = repo.fetch_one(
+            "SELECT id, official_url, career_url, discovery_status, career_access, career_url_source "
+            "FROM target_companies WHERE target_id=? AND lower(name)=lower(?)",
+            (target.id, candidate["name"]),
+        )
+        companies.append(upsert_company(TargetCompanyUpsert(
+            target_id=target.id,
+            name=candidate["name"], aliases=candidate["aliases"],
+            official_url=existing["official_url"] if existing else None,
+            career_url=existing["career_url"] if existing else None,
+            target_keywords=_dedupe([*_search_roles(target), *_search_keywords(target)]),
+            fit_reason=candidate["fit_reason"], fit_score=candidate["fit_score"],
+            discovery_status=existing["discovery_status"] if existing else "suggested",
+            career_access=existing["career_access"] if existing else "unknown",
+            career_url_source=existing["career_url_source"] if existing else "unknown",
+            enabled=True,
+        ), existing["id"] if existing else None))
+    plan = create_plan(SearchPlanCreateRequest(
+        target_id=target.id,
+        company_ids=[company.id for company in companies],
+        include_public_search=False,
+        search_base_url=payload.search_base_url,
+        max_results_per_step=max(10, payload.jobs_per_company * 2),
+        max_pages_per_company=max(10, payload.jobs_per_company * 3),
+        max_jobs_per_company=payload.jobs_per_company,
+        rate_limit_seconds=1,
+    )) if companies else None
+    return CompanyDiscoveryResponse(
+        target_id=target.id, companies=companies, plan_id=plan.id if plan else None,
+        ai_enhanced=ai_enhanced, analysis_reason=analysis_reason,
+    )
 
 
 def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
@@ -167,12 +220,15 @@ def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
             query = {
                 "start_urls": [company.career_url], "keywords": keywords,
                 "max_pages": payload.max_pages_per_company, "max_depth": payload.max_depth,
+                "max_results": payload.max_jobs_per_company,
                 "rate_limit_seconds": payload.rate_limit_seconds, "parse_as_job": True,
+                "company_id": company.id, "company_name": company.name,
             }
             step_rows.append(_step_row(plan_id, "company_career", "career_url", f"采集 {company.name} 官网岗位", query, now))
             estimated_pages += payload.max_pages_per_company
         elif company.official_url or company.name:
             query = _public_query(target, payload, company=company, purpose="discover_career")
+            query.update({"company_id": company.id, "max_jobs_per_company": payload.max_jobs_per_company})
             step_rows.append(_step_row(plan_id, "web_job_search", "discover_career", f"发现 {company.name} 官方招聘入口", query, now))
             estimated_pages += payload.max_results_per_step
 
@@ -193,6 +249,9 @@ def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
                 "target_id": target.id, "mode": mode, "roles": target.roles, "cities": target.cities,
                 "role_aliases": target.role_aliases, "keywords": _search_keywords(target),
                 "exclude_keywords": target.exclude_keywords, "search_mode": target.search_mode,
+                "experience": target.experience, "education": target.education,
+                "candidate_type": target.candidate_type, "job_type": target.job_type,
+                "company_sizes": target.company_sizes, "industries": target.industries,
                 "source_url": payload.platform_search_urls.get(capability.connector_id),
             }
             reason = "需要用户在本地授权浏览器中登录并确认搜索条件；验证码或风控必须由用户处理。"
@@ -334,10 +393,14 @@ def list_daily_search_runs(limit: int = 30) -> list[DailySearchRunResponse]:
 
 def list_action_inbox() -> list[ActionInboxItem]:
     items: list[ActionInboxItem] = []
+    ready_platforms: set[str] = set()
     for row in repo.fetch_all(
         """SELECT id, platform FROM browser_tasks
         WHERE status='ready' ORDER BY updated_at DESC LIMIT 8"""
     ):
+        if row["platform"] in ready_platforms:
+            continue
+        ready_platforms.add(row["platform"])
         items.append(ActionInboxItem(
             id=f"browser-ready:{row['id']}", kind="browser_ready",
             title=f"在浏览器扩展中执行 {row['platform']} 任务",
@@ -440,6 +503,11 @@ def execute_plan(plan_id: str) -> SearchPlanResponse:
         try:
             _execute_step(plan_id, step)
         except Exception as exc:
+            if step.query.get("company_id"):
+                repo.execute(
+                    "UPDATE target_companies SET discovery_status='failed', updated_at=? WHERE id=?",
+                    (utc_now(), step.query["company_id"]),
+                )
             repo.execute(
                 "UPDATE search_plan_steps SET status='failed', error=?, updated_at=? WHERE id=?",
                 (str(exc), utc_now(), step.id),
@@ -461,6 +529,11 @@ def execute_plan(plan_id: str) -> SearchPlanResponse:
 def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
     query = step.query
     repo.execute("UPDATE search_plan_steps SET status='running', updated_at=? WHERE id=?", (utc_now(), step.id))
+    if query.get("company_id"):
+        repo.execute(
+            "UPDATE target_companies SET discovery_status='searching', updated_at=? WHERE id=?",
+            (utc_now(), query["company_id"]),
+        )
     if step.connector_id == "company_career":
         connector = CompanyCareerConnector()
         search_query = SearchQuery(keyword=" ".join(query.get("keywords", [])), filters=query)
@@ -471,15 +544,34 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
         raise ValueError(f"unsupported executable connector: {step.connector_id}")
     results = asyncio.run(connector.search(search_query))
     if step.connector_id == "web_job_search" and query.get("purpose") == "discover_career":
-        career_urls = [result.url for result in results if result.url and _looks_like_official_career(result.url, result.title)]
+        career_results = sorted(
+            [result for result in results if result.url and _looks_like_official_career(result.url, result.title)],
+            key=lambda result: _career_url_score(result.url, result.title, str(query.get("company") or "")),
+            reverse=True,
+        )
+        career_urls = [result.url for result in career_results]
         if career_urls:
+            career_url = career_urls[0]
+            career_access = _career_access_hint(career_url, career_results[0].title)
+            if query.get("company_id"):
+                repo.execute(
+                    """UPDATE target_companies SET career_url=?, discovery_status='verified',
+                       career_access=?, career_url_source='public_search', updated_at=? WHERE id=?""",
+                    (career_url, career_access, utc_now(), query["company_id"]),
+                )
             connector = CompanyCareerConnector()
             career_filters = {
-                "start_urls": career_urls[:5], "keywords": [query.get("role") or ""],
-                "max_pages": query.get("max_results", 20), "max_depth": 2,
+                "start_urls": [career_url], "keywords": [query.get("role") or ""],
+                "max_pages": query.get("max_results", 20),
+                "max_results": query.get("max_jobs_per_company", 5), "max_depth": 2,
                 "rate_limit_seconds": query.get("rate_limit_seconds", 1.0),
             }
             results = asyncio.run(connector.search(SearchQuery(keyword=str(query.get("role") or ""), filters=career_filters)))
+        elif query.get("company_id"):
+            repo.execute(
+                "UPDATE target_companies SET discovery_status='unverified', updated_at=? WHERE id=?",
+                (utc_now(), query["company_id"]),
+            )
     items = [(result.url, result.title) for result in results if result.url]
     task_id = f"task_{short_hash(plan_id + step.id + utc_now())}"
     repo.create_task_with_items(
@@ -492,6 +584,11 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
     )
     run_import_task(task_id, connector=connector, rate_limit_seconds=float(query.get("rate_limit_seconds", 1.0)))
     task = get_task(task_id)
+    if query.get("company_id") and step.connector_id == "company_career" and task.status == "completed":
+        repo.execute(
+            "UPDATE target_companies SET discovery_status='verified', updated_at=? WHERE id=?",
+            (utc_now(), query["company_id"]),
+        )
     repo.execute(
         "UPDATE search_plan_steps SET status=?, task_id=?, result_count=?, error=?, updated_at=? WHERE id=?",
         ("completed" if task.status == "completed" else task.status, task_id, task.found_count,
@@ -554,7 +651,7 @@ def _step_from_row(row) -> SearchPlanStepResponse:
 
 def _target_from_row(row) -> JobSearchTargetResponse:
     return JobSearchTargetResponse(
-        id=row["id"], name=row["name"], roles=json.loads(row["roles_json"]), cities=json.loads(row["cities_json"]),
+        id=row["id"], name=row["name"], preference_text=row["preference_text"], roles=json.loads(row["roles_json"]), cities=json.loads(row["cities_json"]),
         salary_min_k=row["salary_min_k"], salary_max_k=row["salary_max_k"], experience=row["experience"],
         education=row["education"], candidate_type=row["candidate_type"], job_type=row["job_type"],
         industries=json.loads(row["industries_json"]), company_sizes=json.loads(row["company_sizes_json"]),
@@ -570,8 +667,10 @@ def _target_from_row(row) -> JobSearchTargetResponse:
 
 def _company_from_row(row) -> TargetCompanyResponse:
     return TargetCompanyResponse(
-        id=row["id"], name=row["name"], aliases=json.loads(row["aliases_json"]), official_url=row["official_url"],
+        id=row["id"], target_id=row["target_id"], name=row["name"], aliases=json.loads(row["aliases_json"]), official_url=row["official_url"],
         career_url=row["career_url"], target_keywords=json.loads(row["target_keywords_json"]),
+        fit_reason=row["fit_reason"], fit_score=row["fit_score"], discovery_status=row["discovery_status"],
+        career_access=row["career_access"], career_url_source=row["career_url_source"],
         enabled=bool(row["enabled"]), created_at=row["created_at"], updated_at=row["updated_at"],
     )
 
@@ -601,7 +700,35 @@ def _search_keywords(target: JobSearchTargetResponse) -> list[str]:
 
 def _looks_like_official_career(url: str, title: str) -> bool:
     haystack = f"{url} {title}".lower()
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if any(token in host for token in (
+        "zhipin.com", "liepin.com", "zhaopin.com", "51job.com", "jobui.com", "lagou.com",
+        "linkedin.com", "indeed.com", "glassdoor.com",
+    )):
+        return False
     return any(token in haystack for token in ("career", "careers", "jobs", "join", "招聘", "职位", "岗位"))
+
+
+def _career_url_score(url: str, title: str, company: str) -> float:
+    haystack = f"{url} {title}".lower()
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    score = 0.0
+    if any(token in haystack for token in ("career", "careers", "jobs", "join", "招聘")):
+        score += 5
+    if company and company.lower().replace(" ", "") in haystack.replace(" ", ""):
+        score += 4
+    if any(token in host for token in ("zhipin.com", "liepin.com", "zhaopin.com", "51job.com", "jobui.com")):
+        score -= 8
+    if any(token in title.lower() for token in ("官网", "official", "招聘")):
+        score += 2
+    return score
+
+
+def _career_access_hint(url: str, title: str) -> str:
+    haystack = f"{url} {title}".lower()
+    if any(token in haystack for token in ("登录", "登陆", "login", "sign in")):
+        return "login_required"
+    return "public"
 
 
 def _salary_text(minimum: int | None, maximum: int | None) -> str | None:

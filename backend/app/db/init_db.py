@@ -253,6 +253,7 @@ CREATE TABLE IF NOT EXISTS search_tasks (
 CREATE TABLE IF NOT EXISTS job_search_targets (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
+  preference_text TEXT,
   roles_json TEXT NOT NULL DEFAULT '[]',
   cities_json TEXT NOT NULL DEFAULT '[]',
   salary_min_k INTEGER,
@@ -277,11 +278,17 @@ CREATE TABLE IF NOT EXISTS job_search_targets (
 
 CREATE TABLE IF NOT EXISTS target_companies (
   id TEXT PRIMARY KEY,
+  target_id TEXT REFERENCES job_search_targets(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   aliases_json TEXT NOT NULL DEFAULT '[]',
   official_url TEXT,
   career_url TEXT,
   target_keywords_json TEXT NOT NULL DEFAULT '[]',
+  fit_reason TEXT,
+  fit_score REAL NOT NULL DEFAULT 0,
+  discovery_status TEXT NOT NULL DEFAULT 'suggested',
+  career_access TEXT NOT NULL DEFAULT 'unknown',
+  career_url_source TEXT NOT NULL DEFAULT 'unknown',
   enabled INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -633,6 +640,7 @@ def ensure_schema_migrations(conn) -> None:
         conn.execute("ALTER TABLE search_plan_steps ADD COLUMN step_order INTEGER NOT NULL DEFAULT 0")
     target_columns = {row["name"] for row in conn.execute("PRAGMA table_info(job_search_targets)").fetchall()}
     for column, definition in (
+        ("preference_text", "TEXT"),
         ("role_aliases_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("locked_keywords_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("suggested_keywords_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -640,6 +648,17 @@ def ensure_schema_migrations(conn) -> None:
     ):
         if column not in target_columns:
             conn.execute(f"ALTER TABLE job_search_targets ADD COLUMN {column} {definition}")
+    company_columns = {row["name"] for row in conn.execute("PRAGMA table_info(target_companies)").fetchall()}
+    for column, definition in (
+        ("target_id", "TEXT REFERENCES job_search_targets(id) ON DELETE CASCADE"),
+        ("fit_reason", "TEXT"),
+        ("fit_score", "REAL NOT NULL DEFAULT 0"),
+        ("discovery_status", "TEXT NOT NULL DEFAULT 'suggested'"),
+        ("career_access", "TEXT NOT NULL DEFAULT 'unknown'"),
+        ("career_url_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ):
+        if column not in company_columns:
+            conn.execute(f"ALTER TABLE target_companies ADD COLUMN {column} {definition}")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS daily_search_runs (

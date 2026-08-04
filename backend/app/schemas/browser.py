@@ -34,8 +34,8 @@ class BrowserTaskCreateRequest(BaseModel):
     mode: str
     query: dict = Field(default_factory=dict)
     search_plan_step_id: str | None = None
-    max_pages: int = Field(default=3, ge=1, le=20)
-    max_jobs: int = Field(default=30, ge=1, le=200)
+    max_pages: int = Field(default=2, ge=1, le=20)
+    max_jobs: int = Field(default=12, ge=1, le=200)
 
 
 class BrowserTaskEventResponse(BaseModel):
@@ -114,4 +114,3 @@ class BrowserCaptureRequest(BaseModel):
     platform_job_id: str | None = None
     screenshot_data_url: str | None = None
     metadata: dict = Field(default_factory=dict)
-

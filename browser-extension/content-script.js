@@ -26,6 +26,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return { ok: true, capture: adapter.captureDetail() };
       case "PREPARE_SEARCH":
         return adapter.prepareSearch(message.query || {});
+      case "SCRAPE_FILTERS":
+        return { ok: true, filters: adapter.scrapeFilterOptions() };
       case "NEXT_PAGE":
         return { ok: true, ...(await adapter.nextPage()) };
       default:

@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import uuid
+from dataclasses import replace
 
 from app.connectors.base import SearchQuery, SourceConnector, SourceRef
 from app.connectors.article import ArticleUrlConnector
@@ -412,6 +413,13 @@ def run_import_task(
                     )
                 )
             )
+            company_name = str(task.query.get("company_name") or "").strip()
+            if company_name and company_name not in result.text:
+                result = replace(
+                    result,
+                    text=f"公司：{company_name}\n{result.text}",
+                    metadata={**result.metadata, "target_company_name": company_name},
+                )
             evidence = import_fetch_result(result)
             job_id = None
             if parse_as_job:

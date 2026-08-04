@@ -83,6 +83,7 @@ Implemented a runnable local-first skeleton:
 - Target workspaces expose a readiness checklist and campaign brief containing qualitative fit, strengths, risks, focus topics, sample questions, and interview-source coverage without presenting the heuristic match score as scientific precision.
 - Per-direction local automation policies schedule daily search plans while the backend process is running, with user-controlled time, timezone, public/platform source switches, last result, and next run persisted in SQLite.
 - Local browser notifications are opt-in and surface only new browser actions that need human attention; no external notification service is involved.
+- Browser extension authorization is a one-time local connection: verified tokens remain active until explicitly disconnected, older expiring tokens become persistent on their next successful verification, and the frontend shows connected/waiting/not-configured state without asking users to re-enter the token for each task.
 - Target practice items turn interview questions, match risks, and preparation topics into editable local answer cards with todo, practicing, and ready states.
 - Interview debriefs persist actual questions, strengths, gaps, outcome, difficulty, and next action as private local evidence; actual questions are automatically returned to the target practice queue.
 - Interview evidence is linked by explainable tiers: exact company/role, close role, same company, same role, or general reference.
@@ -291,6 +292,8 @@ Completed in the next-stage implementation:
    - HTML/text/visible screenshot capture into the existing Evidence Store and JobPost pipeline,
    - login/CAPTCHA/risk-control/layout-change pause and user resume,
    - no cookie export, CAPTCHA bypass, message sending, upload, application, or submission actions.
+   - BOSS search-page option discovery and same-label application for city, experience, education, candidate/job type, and company size,
+   - stable list-page execution with sequential background detail tabs, randomized pacing, and invalid/unrelated capture rejection.
 3. Added collection guardrails:
    - no CAPTCHA bypass,
    - no paywall/login bypass,

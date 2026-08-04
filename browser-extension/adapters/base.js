@@ -1,11 +1,12 @@
 globalThis.LocalJobAdapters = globalThis.LocalJobAdapters || {};
 
 globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
-  constructor(platform, detailPatterns, listSelectors, searchSelectors) {
+  constructor(platform, detailPatterns, listSelectors, searchSelectors, filterGroups = {}) {
     this.platform = platform;
     this.detailPatterns = detailPatterns;
     this.listSelectors = listSelectors;
     this.searchSelectors = searchSelectors;
+    this.filterGroups = filterGroups;
   }
 
   isDetailUrl(url = location.href) {
@@ -52,9 +53,9 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
   }
 
   captureDetail() {
-    const root = document.querySelector("main, [class*='job-detail'], [class*='jobDetail'], article") || document.body;
+    const root = document.querySelector(".job-detail-box, .job-detail-container, [class*='job-detail'], [class*='jobDetail'], main, article") || document.body;
     const text = (root?.innerText || document.body?.innerText || "").trim();
-    const heading = document.querySelector("h1, [class*='job-name'], [class*='jobName']")?.textContent?.trim();
+    const heading = (root.querySelector("[class*='job-name'], [class*='jobName'], h1") || document.querySelector("[class*='job-name'], [class*='jobName'], h1"))?.textContent?.trim();
     const platformJobId = this.extractJobId(location.href);
     const snapshot = root.cloneNode(true);
     snapshot.querySelectorAll("script, iframe, object, embed, form").forEach((element) => element.remove());
@@ -83,6 +84,7 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
   }
 
   prepareSearch(query) {
+    const filters = this.applyFilters(query);
     const input = this.searchSelectors.map((selector) => document.querySelector(selector)).find(Boolean);
     if (!input) return { ok: false, reason: "layout_changed", message: "没有识别到平台搜索框，请手动设置条件。" };
     const keyword = (query.roles || query.keywords || []).join(" ") || query.keyword || "";
@@ -95,7 +97,63 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
       ok: true,
       requires_confirmation: true,
       reason: "confirm_search_conditions",
-      message: "已填写岗位关键词。请检查城市、薪资、经验等平台条件，手动开始搜索后点击恢复。"
+      message: `已填写岗位关键词，并匹配 ${filters.applied.length} 项平台筛选。请检查条件后手动开始搜索，再点击恢复。`,
+      filters
+    };
+  }
+
+  scrapeFilterOptions() {
+    const result = {};
+    for (const [key, headings] of Object.entries(this.filterGroups)) {
+      const heading = Array.from(document.querySelectorAll("div,span,dt,label,strong")).find((element) => {
+        const text = (element.textContent || "").replace(/\s+/g, "").replace(/[：:]/g, "");
+        return headings.some((value) => text === value.replace(/\s+/g, "").replace(/[：:]/g, ""));
+      });
+      if (!heading) continue;
+      let container = heading.parentElement;
+      let options = [];
+      for (let depth = 0; container && depth < 5; depth += 1, container = container.parentElement) {
+        const candidates = Array.from(container.querySelectorAll("a,button,li,label,[role='option']"))
+          .map((element) => ({ element, label: (element.textContent || "").replace(/\s+/g, " ").trim() }))
+          .filter((item) => item.label && item.label.length <= 24 && !headings.includes(item.label));
+        if (candidates.length >= 2 && candidates.length <= 40) {
+          options = candidates;
+          break;
+        }
+      }
+      if (options.length) result[key] = { headings, options };
+    }
+    return result;
+  }
+
+  applyFilters(query) {
+    const groups = this.scrapeFilterOptions();
+    const requested = {
+      city: query.cities || [],
+      experience: query.experience ? [query.experience] : [],
+      education: query.education ? [query.education] : [],
+      candidate_type: query.candidate_type ? [query.candidate_type] : [],
+      job_type: query.job_type ? [query.job_type] : [],
+      company_size: query.company_sizes || []
+    };
+    const applied = [];
+    const missing = [];
+    for (const [key, values] of Object.entries(requested)) {
+      if (!values.length) continue;
+      const group = groups[key];
+      for (const value of values.slice(0, key === "company_size" ? 3 : 1)) {
+        const option = group?.options.find((item) => item.label === value || item.label.includes(value) || value.includes(item.label));
+        if (option) {
+          option.element.click();
+          applied.push({ key, value, matched: option.label });
+        } else {
+          missing.push({ key, value, available: group?.options.map((item) => item.label).slice(0, 20) || [] });
+        }
+      }
+    }
+    return {
+      available: Object.fromEntries(Object.entries(groups).map(([key, group]) => [key, group.options.map((item) => item.label)])),
+      applied, missing
     };
   }
 

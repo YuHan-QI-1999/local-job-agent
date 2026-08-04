@@ -38,6 +38,14 @@ class JobListResponse(BaseModel):
     items: list[JobPostResponse]
 
 
+class JobClearResponse(BaseModel):
+    deleted_jobs: int
+    deleted_evidence: int
+    cancelled_browser_tasks: int
+    cleared_search_runs: int
+    removed_files: list[str] = []
+
+
 class JobPostVersionResponse(BaseModel):
     id: str
     job_post_id: str
@@ -74,6 +82,8 @@ class JobRecommendationResponse(BaseModel):
     feedback_effects: list[str] = []
     freshness: RecommendationFreshness
     duplicate: RecommendationDuplicateSignal
+    priority_rank: int = 0
+    priority_label: str = "待判断"
     rank_score: float = Field(exclude=True)
 
 

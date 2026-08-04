@@ -13,23 +13,32 @@ from app.schemas.jobs import (
     RecommendationFreshness,
 )
 from app.search_agent.service import get_target
+from app.resumes.service import get_resume
 
 
-def list_recommendations(target_id: str, review_status: str = "inbox", limit: int = 100) -> JobRecommendationListResponse:
+def list_recommendations(target_id: str, review_status: str = "inbox", limit: int = 100, resume_id: str | None = None) -> JobRecommendationListResponse:
     target = get_target(target_id)
+    resume = get_resume(resume_id) if resume_id else None
+    resume_skills = [str(value).strip() for value in (resume.profile.get("skills", []) if resume else []) if str(value).strip()]
     jobs = list_jobs(limit=500)
-    candidates = [job for job in jobs if not review_status or job.review_status == review_status]
+    candidates = [
+        job for job in jobs
+        if (not review_status or job.review_status == review_status)
+        and not _is_low_quality_job(job)
+        and _has_direction_match(job, target)
+    ]
     feedback = _feedback_profile(target_id)
     duplicates = _duplicate_groups(jobs)
     items = [
-        _score_job(job, target, feedback, duplicates.get(job.id, []))
+        _score_job(job, target, feedback, duplicates.get(job.id, []), resume_skills)
         for job in candidates
     ]
     items.sort(key=lambda item: (item.rank_score, item.job.first_seen_at or ""), reverse=True)
-    return JobRecommendationListResponse(items=items[:limit], learned_feedback_count=feedback["count"])
+    ranked = [item.model_copy(update={"priority_rank": index, "priority_label": _priority_label(item.rank_score)}) for index, item in enumerate(items[:limit], 1)]
+    return JobRecommendationListResponse(items=ranked, learned_feedback_count=feedback["count"])
 
 
-def _score_job(job, target, feedback: dict, related_ids: list[str]) -> JobRecommendationResponse:
+def _score_job(job, target, feedback: dict, related_ids: list[str], resume_skills: list[str] | None = None) -> JobRecommendationResponse:
     haystack = _normalize(f"{job.title} {job.description} {' '.join(job.skills)}")
     title = _normalize(job.title)
     score = 0.0
@@ -41,7 +50,9 @@ def _score_job(job, target, feedback: dict, related_ids: list[str]) -> JobRecomm
     alias_matches = [value for value in target.role_aliases if _normalize(value) in haystack]
     locked_matches = [value for value in target.locked_keywords if _normalize(value) in haystack]
     suggested_matches = [value for value in target.suggested_keywords if _normalize(value) in haystack]
+    preferred_matches = [value for value in target.include_keywords if _normalize(value) in haystack]
     excluded_matches = [value for value in target.exclude_keywords if _normalize(value) in haystack]
+    resume_matches = [value for value in (resume_skills or []) if _normalize(value) and _normalize(value) in haystack]
 
     if core_matches:
         score += 5
@@ -58,6 +69,12 @@ def _score_job(job, target, feedback: dict, related_ids: list[str]) -> JobRecomm
     if target.search_mode == "explore" and suggested_matches:
         score += min(2, len(suggested_matches))
         reasons.append(f"命中探索关键词：{'、'.join(suggested_matches[:3])}")
+    if preferred_matches:
+        score += min(3, len(preferred_matches) * 0.75)
+        reasons.append(f"命中优先条件：{'、'.join(preferred_matches[:3])}")
+    if resume_matches:
+        score += min(4, len(resume_matches) * 0.8)
+        reasons.append(f"简历技能匹配：{'、'.join(resume_matches[:4])}")
     if excluded_matches:
         score -= 8
         conflicts.append(f"命中排除词：{'、'.join(excluded_matches[:3])}")
@@ -136,6 +153,36 @@ def _score_job(job, target, feedback: dict, related_ids: list[str]) -> JobRecomm
         feedback_effects=effects[:3], freshness=freshness, duplicate=duplicate,
         rank_score=score,
     )
+
+
+def _has_direction_match(job, target) -> bool:
+    haystack = _normalize(f"{job.title} {job.description} {' '.join(job.skills)}")
+    roles = [*target.roles, *target.role_aliases]
+    for role in roles:
+        normalized = _normalize(role)
+        if normalized and normalized in haystack:
+            return True
+        tokens = [_normalize(token) for token in re.split(r"[\s/、·,，+-]+", role) if _normalize(token)]
+        if len(tokens) >= 2 and sum(token in haystack for token in tokens) >= 2:
+            return True
+    skill_terms = [*target.locked_keywords, *target.include_keywords]
+    return bool(skill_terms) and sum(_normalize(term) in haystack for term in skill_terms if _normalize(term)) >= min(2, len(skill_terms))
+
+
+def _is_low_quality_job(job) -> bool:
+    title = _normalize(job.title)
+    generic = ("下载app", "不错过boss", "boss每一条消息", "职位详情", "请登录", "登录boss", "首页")
+    if not title or any(value in title for value in generic):
+        return True
+    return len((job.description or "").strip()) < 40
+
+
+def _priority_label(score: float) -> str:
+    if score >= 8:
+        return "优先看"
+    if score >= 5:
+        return "值得看"
+    return "补充判断"
 
 
 def _feedback_profile(target_id: str) -> dict:

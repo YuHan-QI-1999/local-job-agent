@@ -428,12 +428,19 @@ type BrowserAssistRecord = {
 };
 
 type JobSearchTarget = {
-  id: string; name: string; roles: string[]; cities: string[]; salary_min_k?: number | null;
+  id: string; name: string; preference_text?: string | null; roles: string[]; cities: string[]; salary_min_k?: number | null;
   salary_max_k?: number | null; experience?: string | null; education?: string | null;
   candidate_type?: string | null; job_type?: string | null; include_keywords: string[];
   industries: string[]; company_sizes: string[]; work_modes: string[];
   exclude_keywords: string[]; role_aliases: string[]; locked_keywords: string[];
   suggested_keywords: string[]; search_mode: "strict" | "balanced" | "explore"; enabled: boolean;
+};
+
+type SearchIntent = {
+  summary: string; roles: string[]; cities: string[]; company_sizes: string[];
+  experience?: string | null; candidate_type?: string | null; job_type?: string | null;
+  industries: string[]; include_keywords: string[]; exclude_keywords: string[];
+  ai_enhanced: boolean; analysis_reason?: string | null;
 };
 
 type DirectionSuggestion = {
@@ -444,6 +451,7 @@ type DirectionSuggestion = {
 type JobRecommendation = {
   job: JobPost; direction_id: string; direction_name: string;
   relevance_level: "strong" | "possible" | "weak" | "conflict";
+  priority_rank: number; priority_label: string;
   reasons: string[]; conflicts: string[]; feedback_effects: string[];
   freshness: { status: string; label: string; days_old?: number | null };
   duplicate: { possible: boolean; related_job_ids: string[]; reason?: string | null };
@@ -472,8 +480,16 @@ type InterviewDebrief = {
 };
 
 type TargetCompany = {
-  id: string; name: string; aliases: string[]; official_url?: string | null;
+  id: string; target_id?: string | null; name: string; aliases: string[]; official_url?: string | null;
   career_url?: string | null; target_keywords: string[]; enabled: boolean;
+  fit_reason?: string | null; fit_score: number; discovery_status: string;
+  career_access: "public" | "login_required" | "mixed" | "unknown";
+  career_url_source: string;
+};
+
+type CompanyDiscovery = {
+  target_id: string; companies: TargetCompany[]; plan_id?: string | null;
+  ai_enhanced: boolean; analysis_reason?: string | null;
 };
 
 type SearchPlanStep = {
@@ -487,7 +503,12 @@ type SearchPlan = {
   steps: SearchPlanStep[];
 };
 
-type BrowserPairing = { pairing_id: string; token: string; expires_at: string; server_url: string };
+type BrowserPairing = { pairing_id: string; token: string; expires_at?: string | null; server_url: string };
+type BrowserPairingStatus = {
+  state: "not_configured" | "waiting_verification" | "connected";
+  pairing_id?: string | null; name?: string | null; created_at?: string | null;
+  last_seen_at?: string | null; expires_at?: string | null;
+};
 
 type BrowserTask = {
   id: string; platform: string; mode: string; status: string; page_number: number;
@@ -616,10 +637,14 @@ function App() {
   const [actionInbox, setActionInbox] = useState<ActionInboxItem[]>([]);
   const [automationPolicies, setAutomationPolicies] = useState<AutomationPolicy[]>([]);
   const [dailyRunBusy, setDailyRunBusy] = useState(false);
+  const [companyDiscoveryBusy, setCompanyDiscoveryBusy] = useState(false);
+  const [jobsClearing, setJobsClearing] = useState(false);
+  const [operationalRefreshedAt, setOperationalRefreshedAt] = useState(Date.now());
   const [targetCompanies, setTargetCompanies] = useState<TargetCompany[]>([]);
   const [searchPlans, setSearchPlans] = useState<SearchPlan[]>([]);
   const [browserTasks, setBrowserTasks] = useState<BrowserTask[]>([]);
   const [browserPairing, setBrowserPairing] = useState<BrowserPairing | null>(null);
+  const [browserPairingStatus, setBrowserPairingStatus] = useState<BrowserPairingStatus>({ state: "not_configured" });
   const [targetJobs, setTargetJobs] = useState<TargetJob[]>([]);
   const [activeTargetId, setActiveTargetId] = useState("");
   const [targetWorkspace, setTargetWorkspace] = useState<TargetWorkspace | null>(null);
@@ -677,6 +702,8 @@ function App() {
   const [memoryValue, setMemoryValue] = useState("");
   const [memoryNote, setMemoryNote] = useState("");
   const [targetName, setTargetName] = useState("");
+  const [targetPreferenceText, setTargetPreferenceText] = useState("");
+  const [directionIntent, setDirectionIntent] = useState<SearchIntent | null>(null);
   const [targetRoles, setTargetRoles] = useState("");
   const [targetCities, setTargetCities] = useState("");
   const [targetExclude, setTargetExclude] = useState("");
@@ -703,7 +730,7 @@ function App() {
   const [platformSearchUrl, setPlatformSearchUrl] = useState("");
 
   async function refresh() {
-    const [e, j, r, c, cp, ms, providers, rag, t, ir, pr, ar, mem, targets, companies, plans, browser, targetItems, runs, inbox, policies] = await Promise.all([
+    const [e, j, r, c, cp, ms, providers, rag, t, ir, pr, ar, mem, targets, companies, plans, browser, targetItems, runs, inbox, policies, pairingStatus] = await Promise.all([
       api<{ items: EvidenceItem[] }>(withParams("/evidence", evidenceFilter)),
       api<{ items: JobPost[] }>(withParams("/jobs", jobFilter)),
       api<{ items: Resume[] }>("/resumes"),
@@ -725,6 +752,7 @@ function App() {
       api<DailySearchRun[]>("/search-agent/daily-runs"),
       api<ActionInboxItem[]>("/search-agent/action-inbox"),
       api<AutomationPolicy[]>("/automation/policies"),
+      api<BrowserPairingStatus>("/browser/pairings/status"),
     ]);
     setEvidence(e.items);
     setCredibilityDrafts(Object.fromEntries(e.items.map((item) => [item.id, item.credibility_user == null ? "" : String(item.credibility_user)])));
@@ -755,6 +783,7 @@ function App() {
     setDailyRuns(runs);
     setActionInbox(inbox);
     setAutomationPolicies(policies);
+    setBrowserPairingStatus(pairingStatus);
     if (!activeDirectionId && targets[0]) {
       const first = targets[0];
       setActiveDirectionId(first.id);
@@ -763,7 +792,7 @@ function App() {
     const directionId = activeDirectionId || targets[0]?.id;
     if (directionId) {
       const [recommendationResult, previewResult] = await Promise.all([
-        api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(directionId)}&review_status=inbox`),
+        api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(directionId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
         api<SearchTermPreview>(`/search-agent/targets/${directionId}/search-preview`),
       ]);
       setRecommendations(recommendationResult.items);
@@ -820,10 +849,12 @@ function App() {
   }, [actionInbox]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") refreshOperationalState().catch(() => undefined);
-    }, 12000);
-    return () => window.clearInterval(timer);
+    const update = () => refreshOperationalState().catch(() => undefined);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") update(); }, 10000);
+    const onVisible = () => { if (document.visibilityState === "visible") update(); };
+    window.addEventListener("focus", update);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", update); document.removeEventListener("visibilitychange", onVisible); };
   }, []);
 
   const latestEvidence = useMemo(() => evidence[0], [evidence]);
@@ -1329,7 +1360,7 @@ function App() {
   const splitValues = (value: string) => value.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean);
 
   function applyDirectionDraft(target: JobSearchTarget) {
-    setTargetName(target.name); setTargetRoles(target.roles.join(", ")); setTargetCities(target.cities.join(", "));
+    setTargetName(target.name); setTargetPreferenceText(target.preference_text || ""); setTargetRoles(target.roles.join(", ")); setTargetCities(target.cities.join(", "));
     setTargetInclude(target.include_keywords.join(", ")); setTargetExclude(target.exclude_keywords.join(", "));
     setTargetRoleAliases(target.role_aliases.join(", ")); setTargetLocked(target.locked_keywords.join(", "));
     setTargetSuggested(target.suggested_keywords.join(", ")); setTargetSearchMode(target.search_mode);
@@ -1349,7 +1380,7 @@ function App() {
       const saved = await api<JobSearchTarget>(path, {
       method: activeDirectionId ? "PUT" : "POST",
       body: JSON.stringify({
-        name: targetName, roles: splitValues(targetRoles), cities: splitValues(targetCities),
+        name: targetName, preference_text: targetPreferenceText || null, roles: splitValues(targetRoles), cities: splitValues(targetCities),
         salary_min_k: targetSalaryMin ? Number(targetSalaryMin) : null,
         salary_max_k: targetSalaryMax ? Number(targetSalaryMax) : null,
         experience: targetExperience || null, education: targetEducation || null,
@@ -1375,18 +1406,39 @@ function App() {
     applyDirectionDraft(target);
     setDirectionSuggestions([]);
     Promise.all([
-      api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(targetId)}&review_status=inbox`),
+      api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(targetId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
       api<SearchTermPreview>(`/search-agent/targets/${targetId}/search-preview`),
     ]).then(([result, preview]) => { setRecommendations(result.items); setLearnedFeedbackCount(result.learned_feedback_count); setSearchTermPreview(preview); }).catch(err => setError(String(err)));
   }
 
   function newDirection() {
-    setActiveDirectionId(""); setTargetName("新的求职方向"); setTargetRoles(""); setTargetCities("");
+    setActiveDirectionId(""); setTargetName("新的求职方向"); setTargetPreferenceText(""); setDirectionIntent(null); setTargetRoles(""); setTargetCities("");
     setTargetInclude(""); setTargetExclude(""); setTargetRoleAliases(""); setTargetLocked(""); setTargetSuggested("");
     setTargetSalaryMin(""); setTargetSalaryMax(""); setTargetExperience(""); setTargetEducation("");
     setTargetIndustries(""); setTargetCompanySizes(""); setTargetWorkModes("");
     setTargetCandidateType("社招"); setTargetJobType("全职");
     setTargetSearchMode("balanced"); setDirectionSuggestions([]); setSearchTermPreview(null);
+  }
+
+  async function analyzeDirectionIntent() {
+    if (!targetPreferenceText.trim()) return;
+    setDirectionBusy("intent"); setError("");
+    try {
+      const result = await api<SearchIntent>("/search-agent/intent-preview", {
+        method: "POST", body: JSON.stringify({ text: targetPreferenceText }),
+      });
+      const merge = (current: string, incoming: string[]) => splitValues(`${current},${incoming.join(",")}`).filter((value, index, all) => all.indexOf(value) === index).join(", ");
+      if (result.roles.length) setTargetRoles(previous => previous.trim() ? previous : result.roles.join(", "));
+      if (result.cities.length) setTargetCities(result.cities.join(", "));
+      if (result.company_sizes.length) setTargetCompanySizes(result.company_sizes.join(", "));
+      if (result.experience) setTargetExperience(result.experience);
+      if (result.candidate_type) setTargetCandidateType(result.candidate_type);
+      if (result.job_type) setTargetJobType(result.job_type);
+      if (result.industries.length) setTargetIndustries(previous => merge(previous, result.industries));
+      if (result.include_keywords.length) setTargetInclude(previous => merge(previous, result.include_keywords));
+      if (result.exclude_keywords.length) setTargetExclude(previous => merge(previous, result.exclude_keywords));
+      setDirectionIntent(result);
+    } finally { setDirectionBusy(""); }
   }
 
   async function suggestSearchDirections() {
@@ -1421,17 +1473,52 @@ function App() {
     } finally { setDailyRunBusy(false); }
   }
 
+  async function discoverTargetCompanies(targetId: string) {
+    setCompanyDiscoveryBusy(true); setError("");
+    try {
+      const result = await api<CompanyDiscovery>("/search-agent/company-discovery", {
+        method: "POST",
+        body: JSON.stringify({
+          target_id: targetId, resume_id: selectedResume || null,
+          max_companies: 20, jobs_per_company: 5,
+          search_base_url: searchBaseUrl || null, execute_immediately: true,
+        }),
+      });
+      setTargetCompanies(previous => [
+        ...previous.filter(item => item.target_id !== targetId), ...result.companies,
+      ]);
+      [2000, 8000, 20000, 45000].forEach(delay => window.setTimeout(
+        () => refresh().catch(err => setError(String(err))), delay,
+      ));
+      await refresh();
+    } finally { setCompanyDiscoveryBusy(false); }
+  }
+
   async function refreshOperationalState() {
-    const [runs, inbox, browser, policies] = await Promise.allSettled([
+    const [runs, inbox, browser, policies, pairingStatus] = await Promise.allSettled([
       api<DailySearchRun[]>("/search-agent/daily-runs"),
       api<ActionInboxItem[]>("/search-agent/action-inbox"),
       api<{ items: BrowserTask[] }>("/browser/tasks"),
       api<AutomationPolicy[]>("/automation/policies"),
+      api<BrowserPairingStatus>("/browser/pairings/status"),
     ]);
     if (runs.status === "fulfilled") setDailyRuns(runs.value);
     if (inbox.status === "fulfilled") setActionInbox(inbox.value);
     if (browser.status === "fulfilled") setBrowserTasks(browser.value.items);
     if (policies.status === "fulfilled") setAutomationPolicies(policies.value);
+    if (pairingStatus.status === "fulfilled") setBrowserPairingStatus(pairingStatus.value);
+    setOperationalRefreshedAt(Date.now());
+  }
+
+  async function clearAllJobData() {
+    if (!window.confirm("清空全部岗位数据？这会删除岗位、原始缓存、截图、岗位分析/投递关联、搜索运行记录和待执行的招聘平台任务。简历与求职方向会保留。此操作不可撤销。")) return;
+    setJobsClearing(true); setError("");
+    try {
+      await api<{ deleted_jobs: number }>("/jobs", { method: "DELETE" });
+      setSelectedJob(""); setRecommendations([]); setTargetWorkspace(null); setReport(null); setPrepReport(null);
+      await refresh();
+      await refreshOperationalState();
+    } finally { setJobsClearing(false); }
   }
 
   async function openTodayAction(item: ActionInboxItem) {
@@ -1524,9 +1611,19 @@ function App() {
   async function createBrowserPairing() {
     setError("");
     const pairing = await api<BrowserPairing>("/browser/pairings", {
-      method: "POST", body: JSON.stringify({ name: "Chrome extension", expires_in_days: 30 }),
+      method: "POST", body: JSON.stringify({ name: "Chrome extension", expires_in_days: null }),
     });
     setBrowserPairing(pairing);
+    setBrowserPairingStatus({ state: "waiting_verification", pairing_id: pairing.pairing_id, name: "Chrome extension" });
+  }
+
+  async function disconnectBrowserPairing() {
+    const pairingId = browserPairingStatus.pairing_id;
+    if (!pairingId || !window.confirm("解除浏览器扩展连接？解除后扩展需要重新输入一次连接口令。")) return;
+    setError("");
+    await api<{ disconnected: boolean }>(`/browser/pairings/${pairingId}`, { method: "DELETE" });
+    setBrowserPairing(null);
+    setBrowserPairingStatus({ state: "not_configured" });
   }
 
   async function resumeBrowserTask(taskId: string) {
@@ -1829,16 +1926,18 @@ function App() {
 
       {activeView === "home" && (
         <DashboardPage
-          counts={{ directions: searchTargets.length, candidates: jobs.filter(job => job.review_status === "inbox").length, targets: targetJobs.length, applications: applications.length, waitingBrowser: waitingBrowserCount }}
+          counts={{ directions: searchTargets.length, candidates: recommendations.length, targets: targetJobs.length, applications: applications.length, waitingBrowser: waitingBrowserCount }}
           directions={searchTargets}
           activeDirectionId={activeDirectionId}
           actions={actionInbox}
           runs={dailyRuns}
-          recentJobs={jobs.filter(job => job.review_status === "inbox").slice(0, 5).map((job) => ({ id: job.id, title: job.title, company: job.company_name_raw, city: job.city }))}
+          recentJobs={recommendations.slice(0, 5).map(({ job }) => ({ id: job.id, title: job.title, company: job.company_name_raw, city: job.city }))}
           busy={dailyRunBusy}
+          refreshedAt={operationalRefreshedAt}
           onNavigate={navigate}
           onStart={(id) => startDailySearch(id).catch(err => setError(String(err)))}
           onOpenAction={(item) => openTodayAction(item).catch(err => setError(String(err)))}
+          onRefresh={() => refreshOperationalState().catch(err => setError(String(err)))}
         />
       )}
 
@@ -1848,7 +1947,7 @@ function App() {
         activeId={activeDirectionId}
         selectedResumeId={selectedResume}
         draft={{
-          name: targetName, roles: targetRoles, cities: targetCities, include: targetInclude,
+          name: targetName, preferenceText: targetPreferenceText, roles: targetRoles, cities: targetCities, include: targetInclude,
           locked: targetLocked, exclude: targetExclude, aliases: targetRoleAliases,
           suggested: targetSuggested, searchMode: targetSearchMode,
           salaryMin: targetSalaryMin, salaryMax: targetSalaryMax, experience: targetExperience,
@@ -1856,6 +1955,7 @@ function App() {
           workModes: targetWorkModes, candidateType: targetCandidateType, jobType: targetJobType,
         }}
         suggestions={directionSuggestions}
+        intent={directionIntent}
         preview={searchTermPreview}
         automation={automationPolicies.find(item => item.target_id === activeDirectionId) || null}
         busy={directionBusy || (dailyRunBusy ? "run" : "")}
@@ -1864,7 +1964,7 @@ function App() {
         onResume={setSelectedResume}
         onDraft={(field, value) => {
           const setters: Record<string, (next: any) => void> = {
-            name: setTargetName, roles: setTargetRoles, cities: setTargetCities, include: setTargetInclude,
+            name: setTargetName, preferenceText: setTargetPreferenceText, roles: setTargetRoles, cities: setTargetCities, include: setTargetInclude,
             locked: setTargetLocked, exclude: setTargetExclude, aliases: setTargetRoleAliases,
             suggested: setTargetSuggested, searchMode: setTargetSearchMode,
             salaryMin: setTargetSalaryMin, salaryMax: setTargetSalaryMax,
@@ -1874,6 +1974,7 @@ function App() {
           };
           setters[field]?.(value);
         }}
+        onAnalyzeIntent={() => analyzeDirectionIntent().catch(err => setError(String(err)))}
         onSuggest={suggestSearchDirections}
         onAccept={acceptDirectionSuggestion}
         onDismiss={(item) => setDirectionSuggestions(items => items.filter(candidate => candidate !== item))}
@@ -2050,12 +2151,19 @@ function App() {
         targetJobs={targetJobs}
         targets={searchTargets}
         activeDirectionId={activeDirectionId}
+        companies={targetCompanies}
         plans={searchPlans}
         browserTasks={browserTasks}
         pairing={browserPairing}
+        pairingStatus={browserPairingStatus}
         busy={dailyRunBusy}
+        discoveringCompanies={companyDiscoveryBusy}
+        clearing={jobsClearing}
         onStartDaily={startDailySearch}
+        onDiscoverCompanies={discoverTargetCompanies}
         onPair={createBrowserPairing}
+        onClearJobs={clearAllJobData}
+        onDisconnect={disconnectBrowserPairing}
         onResumeTask={resumeBrowserTask}
         onReview={updateJobReview}
         onTarget={addJobToTargets}

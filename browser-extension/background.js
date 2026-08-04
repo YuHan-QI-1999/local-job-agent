@@ -1,8 +1,14 @@
 const PLATFORM_HOME = {
-  boss: "https://www.zhipin.com/",
+  boss: "https://www.zhipin.com/web/geek/jobs",
   liepin: "https://www.liepin.com/",
   zhaopin: "https://www.zhaopin.com/",
   nowcoder: "https://www.nowcoder.com/"
+};
+
+const PLATFORM_SEARCH_PATH = {
+  boss: "/web/geek/job",
+  liepin: "/zhaopin",
+  zhaopin: "/sou"
 };
 
 async function config() {
@@ -78,22 +84,64 @@ async function heartbeat(task, pageNumber, discoveredCount) {
   });
 }
 
-async function captureCurrent(tab, task) {
+async function captureCurrent(tab, task, allowScreenshot = true) {
   const state = await send(tab.id, { type: "DETECT_STATE", platform: task.platform });
   if (state?.blocking) return pause(task, state.blocking.reason, state.blocking.message);
   if (!state?.is_detail) return pause(task, "open_detail", "请打开一个详情页后恢复任务。");
   const result = await send(tab.id, { type: "CAPTURE_DETAIL", platform: task.platform });
   if (!result?.ok || !result.capture?.text) return pause(task, "layout_changed", "未能读取岗位详情，请检查页面结构。", result || {});
+  const quality = captureQuality(result.capture, task);
+  if (!quality.accepted) return { ok: true, skipped: true, reason: quality.reason };
   let screenshot = null;
-  try { screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" }); } catch (_) {}
+  if (allowScreenshot) {
+    try { screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" }); } catch (_) {}
+  }
   await api(`/browser/tasks/${task.id}/captures`, {
     method: "POST", body: JSON.stringify({ ...result.capture, screenshot_data_url: screenshot })
   });
   return { ok: true };
 }
 
+function normalized(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+}
+
+function captureQuality(capture, task) {
+  const title = normalized(capture.title);
+  const haystack = normalized(`${capture.title} ${capture.text}`);
+  const generic = ["下载app", "不错过boss", "boss每一条消息", "职位详情", "请登录", "首页"];
+  if (!title || generic.some((item) => title.includes(item)) || String(capture.text || "").trim().length < 80) {
+    return { accepted: false, reason: "页面不是有效岗位详情" };
+  }
+  const excluded = (task.query?.exclude_keywords || []).map(normalized).filter(Boolean);
+  if (excluded.some((item) => haystack.includes(item))) return { accepted: false, reason: "命中排除关键词" };
+  const roles = [...(task.query?.roles || []), ...(task.query?.role_aliases || [])].map(normalized).filter(Boolean);
+  if (roles.length && !roles.some((item) => haystack.includes(item))) {
+    const exploreKeywords = task.query?.search_mode === "explore" ? (task.query?.keywords || []).map(normalized).filter(Boolean) : [];
+    if (!exploreKeywords.some((item) => haystack.includes(item))) return { accepted: false, reason: "未命中核心岗位方向" };
+  }
+  return { accepted: true };
+}
+
+function randomDelay(minimum, maximum) {
+  return new Promise((resolve) => setTimeout(resolve, minimum + Math.floor(Math.random() * (maximum - minimum + 1))));
+}
+
+async function captureInBackground(url, task) {
+  const detailTab = await chrome.tabs.create({ url, active: false });
+  try {
+    if (detailTab.status !== "complete") await waitForTab(detailTab.id);
+    const current = await chrome.tabs.get(detailTab.id);
+    return await captureCurrent(current, task, false);
+  } finally {
+    try { await chrome.tabs.remove(detailTab.id); } catch (_) {}
+  }
+}
+
 async function runListTask(tab, task) {
   const seen = new Set();
+  let capturedCount = 0;
+  let skippedCount = 0;
   let page = 1;
   while (page <= task.max_pages && seen.size < task.max_jobs) {
     const listUrl = (await chrome.tabs.get(tab.id)).url;
@@ -108,22 +156,21 @@ async function runListTask(tab, task) {
     for (const url of links) {
       if (seen.size >= task.max_jobs) break;
       seen.add(url);
-      await navigate(tab.id, url);
-      const captured = await captureCurrent(tab, task);
+      const captured = await captureInBackground(url, task);
       if (!captured.ok) return captured;
-      await navigate(tab.id, listUrl);
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      if (captured.skipped) skippedCount += 1; else capturedCount += 1;
+      await randomDelay(2200, 4800);
     }
     if (page >= task.max_pages || seen.size >= task.max_jobs) break;
     const beforeUrl = (await chrome.tabs.get(tab.id)).url;
     const moved = await send(tab.id, { type: "NEXT_PAGE", platform: task.platform });
     if (!moved?.moved) break;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await randomDelay(3500, 6500);
     const afterUrl = (await chrome.tabs.get(tab.id)).url;
     if (afterUrl !== beforeUrl) await new Promise((resolve) => setTimeout(resolve, 800));
     page += 1;
   }
-  return { ok: true, captured: seen.size, pages: page };
+  return { ok: true, captured: capturedCount, skipped: skippedCount, pages: page };
 }
 
 async function runTask(task) {
@@ -132,14 +179,15 @@ async function runTask(task) {
   const requestedUrl = task.query?.source_url;
   if (task.mode === "search_url" && requestedUrl && tab.url !== requestedUrl) {
     await navigate(tab.id, requestedUrl);
-  } else if (task.mode === "condition_form" && !String(tab.url || "").includes(PLATFORM_HOME[task.platform].split("//")[1].split("/")[0])) {
+  } else if (task.mode === "condition_form" && (!String(tab.url || "").includes(PLATFORM_HOME[task.platform].split("//")[1].split("/")[0]) || (PLATFORM_SEARCH_PATH[task.platform] && !String(tab.url || "").includes(PLATFORM_SEARCH_PATH[task.platform])))) {
     await navigate(tab.id, PLATFORM_HOME[task.platform]);
   }
   tab = await chrome.tabs.get(tab.id);
   const state = await send(tab.id, { type: "DETECT_STATE", platform: task.platform });
   if (state?.blocking) return pause(task, state.blocking.reason, state.blocking.message);
 
-  if (task.mode === "condition_form" && !state?.links && !state?.is_detail) {
+  const searchAlreadyConfirmed = (task.events || []).some((event) => event.event_type === "waiting_user" && event.message?.includes("搜索"));
+  if (task.mode === "condition_form" && !searchAlreadyConfirmed) {
     const prepared = await send(tab.id, { type: "PREPARE_SEARCH", platform: task.platform, query: task.query });
     return pause(task, prepared.reason || "confirm_search_conditions", prepared.message || "请确认平台搜索条件后恢复。", prepared);
   }
@@ -151,7 +199,7 @@ async function runTask(task) {
   const result = await runListTask(tab, task);
   if (result.ok) {
     await api(`/browser/tasks/${task.id}/complete`, {
-      method: "POST", body: JSON.stringify({ status: "completed", message: `完成 ${result.pages} 页采集。` })
+      method: "POST", body: JSON.stringify({ status: "completed", message: `完成 ${result.pages} 页采集，保存 ${result.captured} 个相关岗位，过滤 ${result.skipped} 个无关或无效页面。` })
     });
   }
   return result;

@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 class JobSearchTargetUpsert(BaseModel):
     name: str = Field(min_length=1)
+    preference_text: str | None = None
     roles: list[str] = Field(min_length=1)
     cities: list[str] = []
     salary_min_k: int | None = Field(default=None, ge=0)
@@ -44,11 +45,17 @@ class SearchTermPreviewResponse(BaseModel):
 
 
 class TargetCompanyUpsert(BaseModel):
+    target_id: str | None = None
     name: str = Field(min_length=1)
     aliases: list[str] = []
     official_url: str | None = None
     career_url: str | None = None
     target_keywords: list[str] = []
+    fit_reason: str | None = None
+    fit_score: float = Field(default=0, ge=0, le=100)
+    discovery_status: Literal["suggested", "searching", "verified", "unverified", "failed"] = "suggested"
+    career_access: Literal["public", "login_required", "mixed", "unknown"] = "unknown"
+    career_url_source: Literal["manual", "public_search", "catalog", "unknown"] = "unknown"
     enabled: bool = True
 
 
@@ -56,6 +63,23 @@ class TargetCompanyResponse(TargetCompanyUpsert):
     id: str
     created_at: str
     updated_at: str
+
+
+class CompanyDiscoveryRequest(BaseModel):
+    target_id: str
+    resume_id: str | None = None
+    max_companies: int = Field(default=20, ge=1, le=50)
+    jobs_per_company: int = Field(default=5, ge=1, le=20)
+    search_base_url: str | None = None
+    execute_immediately: bool = True
+
+
+class CompanyDiscoveryResponse(BaseModel):
+    target_id: str
+    companies: list[TargetCompanyResponse]
+    plan_id: str | None = None
+    ai_enhanced: bool = False
+    analysis_reason: str | None = None
 
 
 class SearchPlanCreateRequest(BaseModel):
@@ -66,6 +90,7 @@ class SearchPlanCreateRequest(BaseModel):
     public_sites: list[str] = []
     max_results_per_step: int = Field(default=20, ge=1, le=100)
     max_pages_per_company: int = Field(default=20, ge=1, le=100)
+    max_jobs_per_company: int = Field(default=5, ge=1, le=20)
     max_depth: int = Field(default=2, ge=0, le=4)
     rate_limit_seconds: float = Field(default=1.0, ge=0.2, le=30)
     platform_modes: list[Literal["condition_form", "search_url", "current_page"]] = []
@@ -124,6 +149,25 @@ class DirectionSuggestion(BaseModel):
 
 class DirectionSuggestionResponse(BaseModel):
     items: list[DirectionSuggestion]
+
+
+class SearchIntentRequest(BaseModel):
+    text: str = Field(min_length=3, max_length=4000)
+
+
+class SearchIntentResponse(BaseModel):
+    summary: str
+    roles: list[str] = []
+    cities: list[str] = []
+    company_sizes: list[str] = []
+    experience: str | None = None
+    candidate_type: str | None = None
+    job_type: str | None = None
+    industries: list[str] = []
+    include_keywords: list[str] = []
+    exclude_keywords: list[str] = []
+    ai_enhanced: bool = False
+    analysis_reason: str | None = None
 
 
 class DailySearchRunCreateRequest(BaseModel):

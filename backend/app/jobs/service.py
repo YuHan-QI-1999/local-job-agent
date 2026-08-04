@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import uuid
 from app.db.session import get_connection
-from app.evidence.service import get_evidence_item, utc_now
+from app.evidence.service import delete_evidence, get_evidence_item, utc_now
 from app.jobs.parser import extract_company_name, list_to_json, parse_job_text
-from app.schemas.jobs import JobPostResponse, JobPostVersionResponse
+from app.schemas.jobs import JobClearResponse, JobPostResponse, JobPostVersionResponse
 from app.storage.hash import sha256_text, short_hash
 
 
@@ -92,6 +92,41 @@ def resolve_job_id(source_url: str | None, content_hash: str, title: str) -> str
     if source_url:
         return f"job_url_{short_hash(source_url)}"
     return f"job_{short_hash(title + content_hash)}"
+
+
+def clear_all_jobs() -> JobClearResponse:
+    conn = get_connection()
+    try:
+        rows = conn.execute("SELECT DISTINCT evidence_item_id FROM job_posts").fetchall()
+        deleted_jobs = conn.execute("SELECT COUNT(*) FROM job_posts").fetchone()[0]
+    finally:
+        conn.close()
+
+    removed_files: list[str] = []
+    deleted_evidence = 0
+    for row in rows:
+        result = delete_evidence(row["evidence_item_id"])
+        deleted_evidence += int(result.deleted)
+        removed_files.extend(result.removed_files)
+
+    conn = get_connection()
+    try:
+        platforms = ("boss", "liepin", "zhaopin")
+        cancelled_browser_tasks = conn.execute(
+            "SELECT COUNT(*) FROM browser_tasks WHERE platform IN (?, ?, ?)", platforms
+        ).fetchone()[0]
+        conn.execute("DELETE FROM browser_tasks WHERE platform IN (?, ?, ?)", platforms)
+        cleared_search_runs = conn.execute("SELECT COUNT(*) FROM daily_search_runs").fetchone()[0]
+        conn.execute("DELETE FROM daily_search_runs")
+        conn.execute("DELETE FROM search_plans")
+        conn.commit()
+    finally:
+        conn.close()
+    return JobClearResponse(
+        deleted_jobs=deleted_jobs, deleted_evidence=deleted_evidence,
+        cancelled_browser_tasks=cancelled_browser_tasks, cleared_search_runs=cleared_search_runs,
+        removed_files=list(dict.fromkeys(removed_files)),
+    )
 
 
 def insert_job_version(conn, job_id: str, evidence_id: str, content_hash: str, parsed, observed_at: str) -> None:

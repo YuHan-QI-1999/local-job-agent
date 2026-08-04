@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import secrets
 import uuid
 import urllib.parse
@@ -128,6 +129,10 @@ def create_browser_task(payload: BrowserTaskCreateRequest) -> BrowserTaskRespons
     conn = get_connection()
     try:
         conn.execute(
+            "UPDATE browser_tasks SET status='cancelled', updated_at=? WHERE platform=? AND mode=? AND status='ready'",
+            (now, platform, mode),
+        )
+        conn.execute(
             """INSERT INTO browser_tasks
             (id, search_plan_step_id, platform, mode, query_json, status, max_pages, max_jobs,
              requires_user_action, created_at, updated_at)
@@ -163,8 +168,8 @@ def ensure_task_for_plan_step(step) -> BrowserTaskResponse:
             mode=step.mode,
             query=step.query,
             search_plan_step_id=step.id,
-            max_pages=int(step.query.get("max_pages") or 3),
-            max_jobs=int(step.query.get("max_jobs") or 30),
+            max_pages=int(step.query.get("max_pages") or 2),
+            max_jobs=int(step.query.get("max_jobs") or 12),
         )
     )
 
@@ -307,6 +312,8 @@ def capture_job(task_id: str, pairing_id: str, payload: BrowserCaptureRequest) -
     }
     artifact_kind = str(task.query.get("artifact_kind") or "job_post")
     is_interview = artifact_kind == "interview_experience"
+    if not is_interview:
+        _validate_job_capture_quality(payload, task.query)
     evidence = import_fetch_result(
         RawFetchResult(
             title=payload.title,
@@ -355,6 +362,22 @@ def capture_job(task_id: str, pairing_id: str, payload: BrowserCaptureRequest) -
     if row is None:
         row = _capture_by_identity(task_id, payload.source_url, evidence.content_hash)
     return _capture_from_row(row)
+
+
+def _validate_job_capture_quality(payload: BrowserCaptureRequest, query: dict) -> None:
+    normalize = lambda value: re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(value or "").lower())
+    title = normalize(payload.title)
+    haystack = normalize(f"{payload.title} {payload.text}")
+    if not title or len(payload.text.strip()) < 40 or any(value in title for value in ("下载app", "不错过boss", "职位详情", "请登录", "首页")):
+        raise ValueError("captured page is not a valid job detail")
+    excluded = [normalize(item) for item in query.get("exclude_keywords", []) if normalize(item)]
+    if any(item in haystack for item in excluded):
+        raise ValueError("captured job matches an excluded keyword")
+    roles = [normalize(item) for item in [*query.get("roles", []), *query.get("role_aliases", [])] if normalize(item)]
+    if roles and not any(item in haystack for item in roles):
+        explore = [normalize(item) for item in query.get("keywords", []) if normalize(item)] if query.get("search_mode") == "explore" else []
+        if not any(item in haystack for item in explore):
+            raise ValueError("captured job does not match the configured direction")
 
 
 def _sync_interview_query(task_id: str, status: str) -> None:
