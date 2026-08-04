@@ -14,7 +14,9 @@ function show(value) {
 document.getElementById("save").addEventListener("click", async () => {
   await chrome.storage.local.set({ serverUrl: serverUrl.value.trim(), browserToken: browserToken.value.trim() });
   show("正在验证……");
-  chrome.runtime.sendMessage({ type: "VERIFY" }, show);
+  chrome.runtime.sendMessage({ type: "VERIFY" }, (result) => {
+    show(result?.ok ? "连接成功。以后执行任务无需重复填写口令。" : result);
+  });
 });
 
 document.getElementById("run").addEventListener("click", () => {

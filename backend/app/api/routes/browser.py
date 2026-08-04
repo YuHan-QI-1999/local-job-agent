@@ -10,6 +10,8 @@ from app.browser.service import (
     complete_task,
     create_browser_task,
     create_pairing,
+    disconnect_pairing,
+    get_pairing_status,
     get_browser_task,
     heartbeat_task,
     list_browser_tasks,
@@ -24,6 +26,8 @@ from app.schemas.browser import (
     BrowserHeartbeatRequest,
     BrowserPairRequest,
     BrowserPairResponse,
+    BrowserPairStatusResponse,
+    BrowserDisconnectResponse,
     BrowserPauseRequest,
     BrowserTaskCreateRequest,
     BrowserTaskListResponse,
@@ -44,6 +48,19 @@ def pairing_id(x_browser_token: str | None = Header(default=None)) -> str:
 @router.post("/pairings", response_model=BrowserPairResponse)
 def pair(payload: BrowserPairRequest) -> BrowserPairResponse:
     return create_pairing(payload.name, payload.expires_in_days)
+
+
+@router.get("/pairings/status", response_model=BrowserPairStatusResponse)
+def pair_status() -> BrowserPairStatusResponse:
+    return get_pairing_status()
+
+
+@router.delete("/pairings/{pairing_id}", response_model=BrowserDisconnectResponse)
+def disconnect(pairing_id: str) -> BrowserDisconnectResponse:
+    try:
+        return disconnect_pairing(pairing_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Browser pairing not found") from exc
 
 
 @router.post("/verify", response_model=dict)
@@ -127,4 +144,3 @@ def complete(task_id: str, payload: BrowserCompleteRequest, x_browser_token: str
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-

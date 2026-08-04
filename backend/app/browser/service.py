@@ -18,6 +18,8 @@ from app.schemas.browser import (
     BrowserCaptureResponse,
     BrowserEventRequest,
     BrowserPairResponse,
+    BrowserPairStatusResponse,
+    BrowserDisconnectResponse,
     BrowserTaskCreateRequest,
     BrowserTaskEventResponse,
     BrowserTaskResponse,
@@ -39,23 +41,57 @@ CONNECTOR_TO_PLATFORM = {
 SUPPORTED_MODES = {"condition_form", "search_url", "current_page"}
 
 
-def create_pairing(name: str, expires_in_days: int) -> BrowserPairResponse:
+def create_pairing(name: str, expires_in_days: int | None = None) -> BrowserPairResponse:
     token = secrets.token_urlsafe(32)
     pairing_id = f"browser_{uuid.uuid4().hex[:16]}"
     now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(days=expires_in_days)
+    expires_at = now + timedelta(days=expires_in_days) if expires_in_days else None
     conn = get_connection()
     try:
+        conn.execute("UPDATE browser_pairings SET status='revoked' WHERE name=? AND status='active'", (name,))
         conn.execute(
             """INSERT INTO browser_pairings
             (id, name, token_hash, status, created_at, expires_at)
             VALUES (?, ?, ?, 'active', ?, ?)""",
-            (pairing_id, name, _token_hash(token), now.isoformat(), expires_at.isoformat()),
+            (pairing_id, name, _token_hash(token), now.isoformat(), expires_at.isoformat() if expires_at else None),
         )
         conn.commit()
     finally:
         conn.close()
-    return BrowserPairResponse(pairing_id=pairing_id, token=token, expires_at=expires_at.isoformat())
+    return BrowserPairResponse(pairing_id=pairing_id, token=token, expires_at=expires_at.isoformat() if expires_at else None)
+
+
+def get_pairing_status() -> BrowserPairStatusResponse:
+    now = utc_now()
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """SELECT * FROM browser_pairings
+            WHERE status='active' AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY created_at DESC LIMIT 1""",
+            (now,),
+        ).fetchone()
+        if row is None:
+            return BrowserPairStatusResponse(state="not_configured")
+        return BrowserPairStatusResponse(
+            state="connected" if row["last_seen_at"] else "waiting_verification",
+            pairing_id=row["id"], name=row["name"], created_at=row["created_at"],
+            last_seen_at=row["last_seen_at"], expires_at=row["expires_at"],
+        )
+    finally:
+        conn.close()
+
+
+def disconnect_pairing(pairing_id: str) -> BrowserDisconnectResponse:
+    conn = get_connection()
+    try:
+        cursor = conn.execute("UPDATE browser_pairings SET status='revoked' WHERE id=? AND status='active'", (pairing_id,))
+        if cursor.rowcount == 0:
+            raise KeyError(pairing_id)
+        conn.commit()
+    finally:
+        conn.close()
+    return BrowserDisconnectResponse(disconnected=True, pairing_id=pairing_id)
 
 
 def authenticate_browser(token: str | None) -> str:
@@ -71,7 +107,9 @@ def authenticate_browser(token: str | None) -> str:
         ).fetchone()
         if row is None:
             raise PermissionError("invalid or expired browser pairing token")
-        conn.execute("UPDATE browser_pairings SET last_seen_at=? WHERE id=?", (now, row["id"]))
+        # A successfully verified local extension remains paired until the user
+        # explicitly disconnects it. This also upgrades older expiring pairings.
+        conn.execute("UPDATE browser_pairings SET last_seen_at=?, expires_at=NULL WHERE id=?", (now, row["id"]))
         conn.commit()
         return row["id"]
     finally:

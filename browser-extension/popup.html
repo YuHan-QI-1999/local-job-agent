@@ -6,9 +6,9 @@
       <h1>Local Job Agent</h1>
       <p>使用当前已登录标签页执行岗位与面经搜集任务。</p>
       <label>本地 API<input id="serverUrl" value="http://127.0.0.1:8000/api" /></label>
-      <label>配对 Token<textarea id="browserToken" placeholder="从 Job Search Agent 页面复制"></textarea></label>
+      <label>扩展连接口令<textarea id="browserToken" placeholder="首次连接时从“岗位推荐”页面复制；保存后无需重复填写"></textarea></label>
       <div class="actions"><button id="save">保存并验证</button><button id="run">执行下一个任务</button></div>
-      <pre id="status">尚未配对</pre>
+      <pre id="status">尚未连接</pre>
       <small>遇到登录、验证码或风控时会自动暂停，不会自动投递或发送消息。</small>
     </main>
     <script src="popup.js"></script>

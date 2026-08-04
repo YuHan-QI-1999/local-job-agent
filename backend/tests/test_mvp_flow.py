@@ -59,6 +59,8 @@ from app.browser.service import (
     complete_task,
     create_browser_task,
     create_pairing,
+    disconnect_pairing,
+    get_pairing_status,
     heartbeat_task,
     list_browser_tasks,
     pause_task,
@@ -2692,7 +2694,11 @@ def test_browser_task_pair_claim_pause_resume_capture_and_complete() -> None:
         shutil.rmtree(TEST_DATA_DIR)
     init_db()
     pairing = create_pairing("test extension", 7)
+    assert get_pairing_status().state == "waiting_verification"
     pairing_id = authenticate_browser(pairing.token)
+    connected = get_pairing_status()
+    assert connected.state == "connected"
+    assert connected.expires_at is None
     task = create_browser_task(
         BrowserTaskCreateRequest(
             platform="boss", mode="current_page", query={}, max_pages=1, max_jobs=1,
@@ -2731,6 +2737,8 @@ def test_browser_task_pair_claim_pause_resume_capture_and_complete() -> None:
     assert completed.status == "completed"
     assert completed.captured_count == 1
     assert len(completed.events) >= 6
+    assert disconnect_pairing(pairing_id).disconnected is True
+    assert get_pairing_status().state == "not_configured"
     conn = get_connection()
     try:
         screenshot_path = Path(conn.execute("SELECT screenshot_path FROM browser_captures WHERE id=?", (capture.id,)).fetchone()["screenshot_path"])

@@ -5,14 +5,28 @@ from pydantic import BaseModel, Field
 
 class BrowserPairRequest(BaseModel):
     name: str = Field(default="Local browser extension", min_length=1, max_length=120)
-    expires_in_days: int = Field(default=30, ge=1, le=365)
+    expires_in_days: int | None = Field(default=None, ge=1, le=365)
 
 
 class BrowserPairResponse(BaseModel):
     pairing_id: str
     token: str
-    expires_at: str
+    expires_at: str | None = None
     server_url: str = "http://127.0.0.1:8000/api"
+
+
+class BrowserPairStatusResponse(BaseModel):
+    state: str
+    pairing_id: str | None = None
+    name: str | None = None
+    created_at: str | None = None
+    last_seen_at: str | None = None
+    expires_at: str | None = None
+
+
+class BrowserDisconnectResponse(BaseModel):
+    disconnected: bool
+    pairing_id: str
 
 
 class BrowserTaskCreateRequest(BaseModel):
