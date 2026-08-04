@@ -26,6 +26,32 @@ COMPANY_POOLS = {
     "游戏": ["腾讯", "网易", "米哈游", "莉莉丝游戏", "叠纸游戏", "完美世界"],
 }
 
+# Known official entries are a deterministic fallback. They are intentionally
+# usable without a local meta-search service; job collection is a separate step.
+OFFICIAL_CAREER_URLS = {
+    "字节跳动": "https://jobs.bytedance.com/experienced/",
+    "腾讯": "https://careers.tencent.com/zh-cn/",
+    "阿里巴巴": "https://talent.alibaba.com/",
+    "美团": "https://zhaopin.meituan.com/",
+    "百度": "https://talent.baidu.com/jobs/social",
+    "小红书": "https://job.xiaohongshu.com/",
+    "快手": "https://zhaopin.kuaishou.cn/",
+    "京东": "https://jobs.jd.com/",
+    "拼多多": "https://careers.pinduoduo.com/",
+    "网易": "https://hr.163.com/",
+    "蚂蚁集团": "https://talent.antgroup.com/",
+    "哔哩哔哩": "https://jobs.bilibili.com/",
+    "米哈游": "https://jobs.mihoyo.com/",
+    "携程": "https://careers.ctrip.com/",
+    "携程集团": "https://careers.ctrip.com/",
+    "滴滴": "https://talent.didiglobal.com/",
+    "小米": "https://hr.xiaomi.com/job",
+    "华为": "https://career.huawei.com/",
+    "得物App": "https://campus.dewu.com/",
+    "同程旅行": "https://mhr.ly.com/recruit/schoolPortal/",
+    "唯品会": "https://app-tc.mokahr.com/m/social-recruitment/vipshophr/10038",
+}
+
 
 def propose_companies(target, resume_id: str | None, max_companies: int) -> tuple[list[dict], bool, str | None]:
     resume = get_resume(resume_id) if resume_id else None
@@ -57,9 +83,14 @@ def propose_companies(target, resume_id: str | None, max_companies: int) -> tupl
             "aliases": _dedupe(item.get("aliases", []))[:8],
             "fit_reason": str(item.get("fit_reason") or "符合当前公司方向，建议核对官网岗位。")[:300],
             "fit_score": max(0, min(100, float(item.get("fit_score") or 0))),
+            "career_url": str(item.get("career_url") or OFFICIAL_CAREER_URLS.get(name) or "").strip() or None,
         }
+        if key in merged and not normalized["career_url"]:
+            normalized["career_url"] = merged[key].get("career_url")
         if key not in merged or normalized["fit_score"] > merged[key]["fit_score"]:
             merged[key] = normalized
+        elif normalized["career_url"] and not merged[key].get("career_url"):
+            merged[key]["career_url"] = normalized["career_url"]
     ranked = sorted(merged.values(), key=lambda item: item["fit_score"], reverse=True)
     return ranked[:max_companies], bool(enhanced), reason
 
@@ -140,6 +171,7 @@ def _local_candidates(target, max_companies: int) -> list[dict]:
                 "aliases": [],
                 "fit_reason": f"属于{label}候选池，可进一步核对是否有“{'、'.join(target.roles[:2])}”相关岗位。",
                 "fit_score": max(55, 82 - pool_index * 4 - index * 0.8),
+                "career_url": OFFICIAL_CAREER_URLS.get(name),
             })
     deduped: dict[str, dict] = {}
     for item in result:

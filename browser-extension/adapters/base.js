@@ -28,7 +28,12 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
   }
 
   collectJobLinks() {
+    return this.collectJobCandidates().map((item) => item.url);
+  }
+
+  collectJobCandidates() {
     const candidates = new Set();
+    const details = new Map();
     for (const selector of this.listSelectors) {
       for (const anchor of document.querySelectorAll(selector)) {
         const raw = anchor.href || anchor.closest("a")?.href;
@@ -38,6 +43,12 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
           if (url.hostname === location.hostname && this.isDetailUrl(url.href)) {
             url.hash = "";
             candidates.add(url.href);
+            const card = anchor.closest("article,li,[class*='card'],[class*='item'],[class*='position'],[class*='job']") || anchor;
+            details.set(url.href, {
+              url: url.href,
+              title: (anchor.textContent || card.querySelector("h1,h2,h3,h4")?.textContent || "").replace(/\s+/g, " ").trim(),
+              snippet: (card.textContent || "").replace(/\s+/g, " ").trim().slice(0, 800)
+            });
           }
         } catch (_) {
           // Ignore malformed links from third-party widgets.
@@ -46,10 +57,14 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
     }
     if (!candidates.size) {
       for (const anchor of document.querySelectorAll("a[href]")) {
-        if (this.isDetailUrl(anchor.href)) candidates.add(anchor.href.split("#")[0]);
+        if (this.isDetailUrl(anchor.href)) {
+          const url = anchor.href.split("#")[0];
+          candidates.add(url);
+          details.set(url, { url, title: (anchor.textContent || "").replace(/\s+/g, " ").trim(), snippet: "" });
+        }
       }
     }
-    return [...candidates];
+    return [...candidates].map((url) => details.get(url) || { url, title: "", snippet: "" });
   }
 
   captureDetail() {

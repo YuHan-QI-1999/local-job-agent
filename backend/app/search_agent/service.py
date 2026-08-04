@@ -29,7 +29,7 @@ from app.schemas.search_agent import (
     TargetCompanyResponse,
     TargetCompanyUpsert,
 )
-from app.search_agent.company_discovery import propose_companies
+from app.search_agent.company_discovery import OFFICIAL_CAREER_URLS, propose_companies
 from app.jobs.service import list_jobs
 from app.resumes.service import get_resume
 from app.search_agent.repository import SearchAgentRepository
@@ -39,6 +39,8 @@ from app.browser.service import ensure_task_for_plan_step
 
 
 repo = SearchAgentRepository()
+
+OFFICIAL_API_CAREER_HOSTS = {"careers.tencent.com", "zhaopin.meituan.com", "talent.baidu.com"}
 
 PLATFORM_CAPABILITIES = [
     PlatformConnectorCapability(
@@ -101,6 +103,11 @@ def upsert_target(payload: JobSearchTargetUpsert, target_id: str | None = None) 
         """,
         values,
     )
+    # A saved direction is the source of truth for every later search.  Old
+    # plans must not keep creating browser prompts or writing results produced
+    # from an earlier snapshot of the direction.
+    if existing:
+        _supersede_target_search_work(target_id)
     return get_target(target_id)
 
 
@@ -146,18 +153,20 @@ def upsert_company(payload: TargetCompanyUpsert, company_id: str | None = None) 
         """
         INSERT INTO target_companies
         (id, target_id, name, aliases_json, official_url, career_url, target_keywords_json,
-         fit_reason, fit_score, discovery_status, career_access, career_url_source, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         fit_reason, fit_score, discovery_status, career_access, career_url_source, last_error,
+         enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET target_id=excluded.target_id, name=excluded.name, aliases_json=excluded.aliases_json,
           official_url=excluded.official_url, career_url=excluded.career_url,
           target_keywords_json=excluded.target_keywords_json, fit_reason=excluded.fit_reason,
           fit_score=excluded.fit_score, discovery_status=excluded.discovery_status,
           career_access=excluded.career_access, career_url_source=excluded.career_url_source,
+          last_error=excluded.last_error,
           enabled=excluded.enabled, updated_at=excluded.updated_at
         """,
         (company_id, payload.target_id, payload.name, _dump(payload.aliases), payload.official_url, payload.career_url,
          _dump(payload.target_keywords), payload.fit_reason, payload.fit_score, payload.discovery_status,
-         payload.career_access, payload.career_url_source, int(payload.enabled), created_at, now),
+         payload.career_access, payload.career_url_source, payload.last_error, int(payload.enabled), created_at, now),
     )
     return get_company(company_id)
 
@@ -170,6 +179,7 @@ def get_company(company_id: str) -> TargetCompanyResponse:
 
 
 def list_companies(target_id: str | None = None) -> list[TargetCompanyResponse]:
+    _repair_known_career_urls(target_id)
     if target_id:
         rows = repo.fetch_all(
             "SELECT * FROM target_companies WHERE target_id=? AND enabled=1 ORDER BY fit_score DESC, name", (target_id,)
@@ -181,6 +191,9 @@ def list_companies(target_id: str | None = None) -> list[TargetCompanyResponse]:
 
 def discover_companies(payload: CompanyDiscoveryRequest) -> CompanyDiscoveryResponse:
     target = get_target(payload.target_id)
+    # Re-running discovery replaces the previous run for this direction.  This
+    # also clears browser tasks left behind by partial/failed older plans.
+    _supersede_target_search_work(target.id)
     candidates, ai_enhanced, analysis_reason = propose_companies(target, payload.resume_id, payload.max_companies)
     repo.execute("UPDATE target_companies SET enabled=0, updated_at=? WHERE target_id=?", (utc_now(), target.id))
     companies: list[TargetCompanyResponse] = []
@@ -190,16 +203,19 @@ def discover_companies(payload: CompanyDiscoveryRequest) -> CompanyDiscoveryResp
             "FROM target_companies WHERE target_id=? AND lower(name)=lower(?)",
             (target.id, candidate["name"]),
         )
+        career_url = existing["career_url"] if existing and existing["career_url"] else candidate.get("career_url")
+        catalog_url = candidate.get("career_url")
         companies.append(upsert_company(TargetCompanyUpsert(
             target_id=target.id,
             name=candidate["name"], aliases=candidate["aliases"],
             official_url=existing["official_url"] if existing else None,
-            career_url=existing["career_url"] if existing else None,
+            career_url=career_url,
             target_keywords=_dedupe([*_search_roles(target), *_search_keywords(target)]),
             fit_reason=candidate["fit_reason"], fit_score=candidate["fit_score"],
-            discovery_status=existing["discovery_status"] if existing else "suggested",
-            career_access=existing["career_access"] if existing else "unknown",
-            career_url_source=existing["career_url_source"] if existing else "unknown",
+            discovery_status="verified" if career_url else "suggested",
+            career_access=(existing["career_access"] if existing and existing["career_url"] else "public" if catalog_url else "unknown"),
+            career_url_source=(existing["career_url_source"] if existing and existing["career_url"] else "catalog" if catalog_url else "unknown"),
+            last_error=None,
             enabled=True,
         ), existing["id"] if existing else None))
     plan = create_plan(SearchPlanCreateRequest(
@@ -209,6 +225,8 @@ def discover_companies(payload: CompanyDiscoveryRequest) -> CompanyDiscoveryResp
         search_base_url=payload.search_base_url,
         max_results_per_step=max(10, payload.jobs_per_company * 2),
         max_pages_per_company=max(10, payload.jobs_per_company * 3),
+        # Connectors may over-fetch lightweight list rows internally, but only
+        # the five best candidates proceed to full JD fetching and storage.
         max_jobs_per_company=payload.jobs_per_company,
         rate_limit_seconds=1,
     )) if companies else None
@@ -230,14 +248,37 @@ def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
         keywords = _dedupe([*_search_roles(target), *_search_keywords(target), *company.target_keywords])
         if company.career_url:
             query = {
-                "start_urls": [company.career_url], "keywords": keywords,
+                "start_urls": [company.career_url], "roles": _search_roles(target), "keywords": keywords,
                 "max_pages": payload.max_pages_per_company, "max_depth": payload.max_depth,
                 "max_results": payload.max_jobs_per_company,
                 "rate_limit_seconds": payload.rate_limit_seconds, "parse_as_job": True,
                 "company_id": company.id, "company_name": company.name,
+                "candidate_types": target.candidate_types,
             }
             step_rows.append(_step_row(plan_id, "company_career", "career_url", f"采集 {company.name} 官网岗位", query, now))
             estimated_pages += payload.max_pages_per_company
+            host = urllib.parse.urlparse(company.career_url).hostname
+            if host in OFFICIAL_API_CAREER_HOSTS:
+                continue
+            browser_query = {
+                "source_url": company.career_url, "career_url": company.career_url,
+                "allowed_domains": [host] if host else [], "company_id": company.id,
+                "company_name": company.name, "target_id": target.id, "roles": target.roles,
+                "role_aliases": target.role_aliases, "keywords": _search_keywords(target),
+                "exclude_keywords": target.exclude_keywords, "cities": target.cities,
+                "candidate_type": target.candidate_type, "candidate_types": target.candidate_types,
+                "job_type": target.job_type, "experiences": target.experiences,
+                "education": target.education, "search_mode": target.search_mode,
+                "max_pages": min(4, payload.max_depth + 2), "max_jobs": payload.max_jobs_per_company,
+                "max_jobs_per_company": payload.max_jobs_per_company,
+            }
+            step_rows.append(_step_row(
+                plan_id, "company_official_browser", "search_url",
+                f"浏览器检索 {company.name} 官网岗位", browser_query, now, True,
+                "动态招聘官网需要本地浏览器执行搜索、筛选和详情采集。",
+            ))
+            estimated_pages += browser_query["max_pages"]
+            continue
         elif company.official_url or company.name:
             query = _public_query(target, payload, company=company, purpose="discover_career")
             query.update({"company_id": company.id, "max_jobs_per_company": payload.max_jobs_per_company})
@@ -353,13 +394,19 @@ def suggest_directions(payload: DirectionSuggestionRequest) -> DirectionSuggesti
 
 def create_daily_search_run(payload: DailySearchRunCreateRequest) -> DailySearchRunResponse:
     target = get_target(payload.target_id)
+    company_ids = [row["id"] for row in repo.fetch_all(
+        "SELECT id FROM target_companies WHERE target_id=? AND enabled=1 ORDER BY fit_score DESC",
+        (target.id,),
+    )]
     connectors = (
         payload.platform_connectors or [item.connector_id for item in PLATFORM_CAPABILITIES]
     ) if payload.include_platform_search else []
     plan = create_plan(SearchPlanCreateRequest(
         target_id=target.id,
+        company_ids=company_ids,
         include_public_search=payload.include_public_search,
         search_base_url=payload.search_base_url,
+        max_jobs_per_company=5,
         platform_modes=["condition_form"] if connectors else [],
         platform_connectors=connectors,
     ))
@@ -505,9 +552,14 @@ def list_action_inbox() -> list[ActionInboxItem]:
 
 def execute_plan(plan_id: str) -> SearchPlanResponse:
     plan = get_plan(plan_id)
+    if plan.status in {"cancelled", "superseded"}:
+        return plan
     now = utc_now()
     repo.execute("UPDATE search_plans SET status='running', started_at=? WHERE id=?", (now, plan_id))
     for step in plan.steps:
+        current = repo.fetch_one("SELECT status FROM search_plans WHERE id=?", (plan_id,))
+        if current is None or current["status"] != "running":
+            break
         if step.requires_user_action:
             ensure_task_for_plan_step(step)
             repo.execute("UPDATE search_plan_steps SET status='waiting_user', updated_at=? WHERE id=?", (utc_now(), step.id))
@@ -516,15 +568,14 @@ def execute_plan(plan_id: str) -> SearchPlanResponse:
             _execute_step(plan_id, step)
         except Exception as exc:
             if step.query.get("company_id"):
-                repo.execute(
-                    "UPDATE target_companies SET discovery_status='failed', updated_at=? WHERE id=?",
-                    (utc_now(), step.query["company_id"]),
-                )
+                _record_company_collection_failure(step.query["company_id"], str(exc))
             repo.execute(
                 "UPDATE search_plan_steps SET status='failed', error=?, updated_at=? WHERE id=?",
                 (str(exc), utc_now(), step.id),
             )
     refreshed = get_plan(plan_id)
+    if refreshed.status in {"cancelled", "superseded"}:
+        return refreshed
     statuses = {step.status for step in refreshed.steps}
     if statuses <= {"completed"}:
         status = "completed"
@@ -541,9 +592,9 @@ def execute_plan(plan_id: str) -> SearchPlanResponse:
 def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
     query = step.query
     repo.execute("UPDATE search_plan_steps SET status='running', updated_at=? WHERE id=?", (utc_now(), step.id))
-    if query.get("company_id"):
+    if query.get("company_id") and query.get("purpose") == "discover_career":
         repo.execute(
-            "UPDATE target_companies SET discovery_status='searching', updated_at=? WHERE id=?",
+            "UPDATE target_companies SET discovery_status='searching', last_error=NULL, updated_at=? WHERE id=?",
             (utc_now(), query["company_id"]),
         )
     if step.connector_id == "company_career":
@@ -555,6 +606,13 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
     else:
         raise ValueError(f"unsupported executable connector: {step.connector_id}")
     results = asyncio.run(connector.search(search_query))
+    current = repo.fetch_one("SELECT status FROM search_plans WHERE id=?", (plan_id,))
+    if current is None or current["status"] != "running":
+        repo.execute(
+            "UPDATE search_plan_steps SET status='cancelled', error=?, updated_at=? WHERE id=?",
+            ("求职方向或公司偏好已更新，本轮旧检索已停止。", utc_now(), step.id),
+        )
+        return
     if step.connector_id == "web_job_search" and query.get("purpose") == "discover_career":
         career_results = sorted(
             [result for result in results if result.url and _looks_like_official_career(result.url, result.title)],
@@ -568,7 +626,7 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
             if query.get("company_id"):
                 repo.execute(
                     """UPDATE target_companies SET career_url=?, discovery_status='verified',
-                       career_access=?, career_url_source='public_search', updated_at=? WHERE id=?""",
+                       career_access=?, career_url_source='public_search', last_error=NULL, updated_at=? WHERE id=?""",
                     (career_url, career_access, utc_now(), query["company_id"]),
                 )
             connector = CompanyCareerConnector()
@@ -581,9 +639,19 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
             results = asyncio.run(connector.search(SearchQuery(keyword=str(query.get("role") or ""), filters=career_filters)))
         elif query.get("company_id"):
             repo.execute(
-                "UPDATE target_companies SET discovery_status='unverified', updated_at=? WHERE id=?",
-                (utc_now(), query["company_id"]),
+                "UPDATE target_companies SET discovery_status='unverified', last_error=?, updated_at=? WHERE id=?",
+                ("公开搜索完成，但没有找到可信的公司官方招聘入口", utc_now(), query["company_id"]),
             )
+    elif step.connector_id == "web_job_search" and query.get("purpose") == "discover_company_jobs":
+        career_host = (urllib.parse.urlparse(str(query.get("career_url") or "")).hostname or "").lower()
+        if career_host:
+            results = [
+                result for result in results
+                if (urllib.parse.urlparse(result.url or "").hostname or "").lower() == career_host
+            ]
+        results = [result for result in results if _looks_like_job_search_result(result, query)]
+    elif step.connector_id == "web_job_search" and query.get("purpose") == "discover_jobs":
+        results = [result for result in results if _looks_like_job_search_result(result, query)]
     items = [(result.url, result.title) for result in results if result.url]
     task_id = f"task_{short_hash(plan_id + step.id + utc_now())}"
     repo.create_task_with_items(
@@ -596,11 +664,16 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
     )
     run_import_task(task_id, connector=connector, rate_limit_seconds=float(query.get("rate_limit_seconds", 1.0)))
     task = get_task(task_id)
-    if query.get("company_id") and step.connector_id == "company_career" and task.status == "completed":
-        repo.execute(
-            "UPDATE target_companies SET discovery_status='verified', updated_at=? WHERE id=?",
-            (utc_now(), query["company_id"]),
-        )
+    if query.get("company_id") and step.connector_id in {"company_career", "web_job_search"}:
+        if task.status == "completed":
+            repo.execute(
+                "UPDATE target_companies SET discovery_status='verified', last_error=NULL, updated_at=? WHERE id=?",
+                (utc_now(), query["company_id"]),
+            )
+        else:
+            _record_company_collection_failure(
+                query["company_id"], "\n".join(task.errors) or f"岗位采集任务状态：{task.status}",
+            )
     repo.execute(
         "UPDATE search_plan_steps SET status=?, task_id=?, result_count=?, error=?, updated_at=? WHERE id=?",
         ("completed" if task.status == "completed" else task.status, task_id, task.found_count,
@@ -623,6 +696,105 @@ def get_plan(plan_id: str) -> SearchPlanResponse:
 def list_plans() -> list[SearchPlanResponse]:
     rows = repo.fetch_all("SELECT id FROM search_plans ORDER BY created_at DESC")
     return [get_plan(row["id"]) for row in rows]
+
+
+def _supersede_target_search_work(target_id: str) -> None:
+    """Stop queued work whose query snapshot belongs to an older direction."""
+    now = utc_now()
+    reason = "求职方向或公司偏好已更新，本轮旧检索已停止。"
+    repo.execute(
+        """UPDATE browser_tasks SET status='cancelled', requires_user_action=0,
+                  user_action_reason=NULL, error=?, finished_at=?, updated_at=?
+           WHERE status IN ('ready','claimed','running','waiting_user')
+             AND search_plan_step_id IN (
+               SELECT s.id FROM search_plan_steps s
+               JOIN search_plans p ON p.id=s.plan_id WHERE p.target_id=?
+             )""",
+        (reason, now, now, target_id),
+    )
+    repo.execute(
+        """UPDATE search_plan_steps SET status='cancelled', error=?, updated_at=?
+           WHERE status IN ('pending','running','waiting_user')
+             AND plan_id IN (SELECT id FROM search_plans WHERE target_id=?)""",
+        (reason, now, target_id),
+    )
+    repo.execute(
+        """UPDATE search_plans SET status='superseded', finished_at=?
+           WHERE target_id=? AND status IN ('draft','running','waiting_user','partial_failed')""",
+        (now, target_id),
+    )
+
+
+def _repair_known_career_urls(target_id: str | None = None) -> None:
+    """Hydrate old failed rows from the built-in official URL catalog."""
+    rows = repo.fetch_all(
+        "SELECT id, name, career_url, career_url_source FROM target_companies WHERE enabled=1" + (" AND target_id=?" if target_id else ""),
+        (target_id,) if target_id else (),
+    )
+    repairs = []
+    now = utc_now()
+    for row in rows:
+        career_url = OFFICIAL_CAREER_URLS.get(row["name"])
+        if career_url and (not row["career_url"] or (
+            row["career_url_source"] == "catalog" and row["career_url"] != career_url
+        )):
+            repairs.append((career_url, now, row["id"]))
+    if repairs:
+        repo.execute_many(
+            """UPDATE target_companies
+               SET career_url=?, discovery_status='verified', career_access='public',
+                   career_url_source='catalog', last_error=NULL, updated_at=?
+               WHERE id=?""",
+            repairs,
+        )
+
+
+def _record_company_collection_failure(company_id: str, error: str) -> None:
+    company = repo.fetch_one("SELECT career_url FROM target_companies WHERE id=?", (company_id,))
+    has_known_entry = bool(company and company["career_url"])
+    repo.execute(
+        "UPDATE target_companies SET discovery_status=?, last_error=?, updated_at=? WHERE id=?",
+        (
+            "verified" if has_known_entry else "failed",
+            ("岗位采集失败：" if has_known_entry else "招聘入口检索失败：") + error[:450],
+            utc_now(),
+            company_id,
+        ),
+    )
+
+
+def _looks_like_job_search_result(result, query: dict) -> bool:
+    text = " ".join([
+        str(result.title or ""), str(result.snippet or ""), str(result.url or ""),
+    ]).lower()
+    job_signals = (
+        "招聘", "职位", "岗位", "工程师", "开发", "job", "jobs", "career",
+        "position", "vacancy", "engineer", "developer", "hiring",
+    )
+    if not any(signal in text for signal in job_signals):
+        return False
+    role_terms = _role_match_terms(str(query.get("role") or ""))
+    company = str(query.get("company") or "").strip().lower()
+    if company and company not in text:
+        # An official-site constrained result need not repeat the company name.
+        career_host = (urllib.parse.urlparse(str(query.get("career_url") or "")).hostname or "").lower()
+        result_host = (urllib.parse.urlparse(str(result.url or "")).hostname or "").lower()
+        if not career_host or result_host != career_host:
+            return False
+    return not role_terms or any(term in text for term in role_terms)
+
+
+def _role_match_terms(role: str) -> list[str]:
+    normalized = role.strip().lower()
+    if not normalized:
+        return []
+    terms = [normalized]
+    for suffix in ("工程师", "开发工程师", "开发", "实习生", "专家", "经理"):
+        shortened = normalized.removesuffix(suffix).strip()
+        if len(shortened) >= 2:
+            terms.append(shortened)
+    terms.extend(token for token in normalized.replace("/", " ").replace("-", " ").split() if len(token) >= 3)
+    return _dedupe(terms)
 
 
 def _public_query(target, payload, *, role=None, city=None, company=None, purpose: str) -> dict:
@@ -693,6 +865,7 @@ def _company_from_row(row) -> TargetCompanyResponse:
         career_url=row["career_url"], target_keywords=json.loads(row["target_keywords_json"]),
         fit_reason=row["fit_reason"], fit_score=row["fit_score"], discovery_status=row["discovery_status"],
         career_access=row["career_access"], career_url_source=row["career_url_source"],
+        last_error=row["last_error"],
         enabled=bool(row["enabled"]), created_at=row["created_at"], updated_at=row["updated_at"],
     )
 

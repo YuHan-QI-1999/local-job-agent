@@ -484,7 +484,7 @@ type TargetCompany = {
   career_url?: string | null; target_keywords: string[]; enabled: boolean;
   fit_reason?: string | null; fit_score: number; discovery_status: string;
   career_access: "public" | "login_required" | "mixed" | "unknown";
-  career_url_source: string;
+  career_url_source: string; last_error?: string | null;
 };
 
 type CompanyDiscovery = {
@@ -730,7 +730,7 @@ function App() {
   const [platformConnector, setPlatformConnector] = useState("boss_browser");
   const [platformSearchUrl, setPlatformSearchUrl] = useState("");
 
-  async function refresh() {
+  async function refresh(directionOverride?: string) {
     const [e, j, r, c, cp, ms, providers, rag, t, ir, pr, ar, mem, targets, companies, plans, browser, targetItems, runs, inbox, policies, pairingStatus] = await Promise.all([
       api<{ items: EvidenceItem[] }>(withParams("/evidence", evidenceFilter)),
       api<{ items: JobPost[] }>(withParams("/jobs", jobFilter)),
@@ -790,7 +790,7 @@ function App() {
       setActiveDirectionId(first.id);
       applyDirectionDraft(first);
     }
-    const directionId = activeDirectionId || targets[0]?.id;
+    const directionId = directionOverride || activeDirectionId || targets[0]?.id;
     if (directionId) {
       const [recommendationResult, previewResult] = await Promise.all([
         api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(directionId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
@@ -845,7 +845,12 @@ function App() {
     if (!urgent) return;
     const lastId = window.localStorage.getItem("local-job-last-notification");
     if (lastId === urgent.id) return;
-    new Notification("求职值班台需要你确认", { body: urgent.title });
+    const notification = new Notification("求职值班台需要你确认", { body: urgent.title });
+    notification.onclick = () => {
+      window.focus();
+      window.location.hash = "search";
+      notification.close();
+    };
     window.localStorage.setItem("local-job-last-notification", urgent.id);
   }, [actionInbox]);
 
@@ -1395,7 +1400,12 @@ function App() {
       }),
       });
       setActiveDirectionId(saved.id);
-      await refresh();
+      setSearchTargets(previous => {
+        const withoutSaved = previous.filter(item => item.id !== saved.id);
+        return [saved, ...withoutSaved];
+      });
+      applyDirectionDraft(saved);
+      await refresh(saved.id);
     } finally {
       setDirectionBusy("");
     }

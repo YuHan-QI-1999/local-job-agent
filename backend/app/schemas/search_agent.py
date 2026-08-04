@@ -61,6 +61,7 @@ class TargetCompanyUpsert(BaseModel):
     discovery_status: Literal["suggested", "searching", "verified", "unverified", "failed"] = "suggested"
     career_access: Literal["public", "login_required", "mixed", "unknown"] = "unknown"
     career_url_source: Literal["manual", "public_search", "catalog", "unknown"] = "unknown"
+    last_error: str | None = None
     enabled: bool = True
 
 

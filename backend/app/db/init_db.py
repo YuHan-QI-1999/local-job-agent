@@ -292,6 +292,7 @@ CREATE TABLE IF NOT EXISTS target_companies (
   discovery_status TEXT NOT NULL DEFAULT 'suggested',
   career_access TEXT NOT NULL DEFAULT 'unknown',
   career_url_source TEXT NOT NULL DEFAULT 'unknown',
+  last_error TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -662,6 +663,7 @@ def ensure_schema_migrations(conn) -> None:
         ("discovery_status", "TEXT NOT NULL DEFAULT 'suggested'"),
         ("career_access", "TEXT NOT NULL DEFAULT 'unknown'"),
         ("career_url_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+        ("last_error", "TEXT"),
     ):
         if column not in company_columns:
             conn.execute(f"ALTER TABLE target_companies ADD COLUMN {column} {definition}")

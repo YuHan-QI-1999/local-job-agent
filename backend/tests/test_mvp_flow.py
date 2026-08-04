@@ -15,7 +15,7 @@ os.environ.setdefault("LOCAL_JOB_AGENT_DATA_DIR", str(TEST_DATA_DIR))
 from app.credibility.scoring import CredibilityInput, score_credibility
 from app.credibility.service import ensure_default_profile, update_default_source_type_weights
 from app.connectors import default_connector_registry
-from app.connectors.base import RawFetchResult, SearchQuery
+from app.connectors.base import RawFetchResult, SearchQuery, SearchResult, SourceRef
 from app.connectors.company_career import CompanyCareerConnector
 from app.connectors.documents import document_connector_status, extract_document_text, fetch_extracted_document
 from app.connectors.url import html_to_text
@@ -49,6 +49,7 @@ from app.schemas.search_agent import CompanyDiscoveryRequest, DailySearchRunCrea
 from app.schemas.automation import AutomationPolicyUpsert
 from app.automation.service import run_due_automation_once, upsert_policy
 from app.search_agent.service import create_daily_search_run, create_plan, discover_companies, execute_daily_search_run, execute_plan, get_daily_search_run, get_plan, list_action_inbox, list_companies, preview_search_terms, suggest_directions, upsert_company, upsert_target
+from app.search_agent.service import _looks_like_job_search_result
 from app.search_agent.intent import analyze_search_intent
 from app.tasks.repository import SearchTaskRepository
 from app.connectors.http_safety import validate_public_http_url
@@ -200,11 +201,196 @@ def test_company_discovery_builds_direction_scoped_company_table_and_five_job_st
     assert target.company_preferences == ["互联网中厂", "小红书"]
     assert result.companies[0].name == "小红书"
     assert result.companies[0].fit_reason
+    assert result.companies[0].career_url == "https://job.xiaohongshu.com/"
+    assert result.companies[0].discovery_status == "verified"
+    assert result.companies[0].career_url_source == "catalog"
     assert list_companies(target.id)[0].fit_score >= list_companies(target.id)[-1].fit_score
     plan = get_plan(result.plan_id)
-    assert len(plan.steps) == 6
-    assert all(step.query["max_jobs_per_company"] == 5 for step in plan.steps)
+    assert len(plan.steps) >= 6
+    assert all(step.query.get("max_jobs_per_company", step.query.get("max_results")) == 5 for step in plan.steps)
     assert all(step.query["company_id"] for step in plan.steps)
+
+
+def test_known_career_catalog_repairs_old_failed_company_rows() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="互联网大厂", roles=["后端开发"]))
+    company = upsert_company(TargetCompanyUpsert(
+        target_id=target.id, name="腾讯", discovery_status="failed",
+        last_error="<urlopen error [Errno 61] Connection refused>",
+    ))
+
+    repaired = list_companies(target.id)[0]
+
+    assert repaired.id == company.id
+    assert repaired.career_url == "https://careers.tencent.com/zh-cn/"
+    assert repaired.discovery_status == "verified"
+    assert repaired.career_access == "public"
+    assert repaired.career_url_source == "catalog"
+    assert repaired.last_error is None
+
+
+def test_public_search_falls_back_when_local_searxng_is_not_running(monkeypatch) -> None:
+    connector = WebJobSearchConnector()
+
+    def unavailable_local(*args, **kwargs):
+        raise OSError("connection refused")
+
+    def public_fallback(query: str, max_results: int, sites=None):
+        return [SearchResult(
+            title="Acme Careers", url="https://careers.example.com/jobs/backend",
+            source_type="job_board", metadata={"engine": "public_fallback"},
+        )]
+
+    monkeypatch.setattr(connector, "request_search", unavailable_local)
+    monkeypatch.setattr(connector, "request_public_search", public_fallback)
+
+    results = asyncio.run(connector.search(SearchQuery(
+        keyword="Acme backend careers", filters={"search_base_url": "http://127.0.0.1:8080"},
+    )))
+
+    assert results[0].url == "https://careers.example.com/jobs/backend"
+    assert results[0].metadata["engine"] == "public_fallback"
+
+
+def test_public_job_search_rejects_articles_and_keeps_matching_job_pages() -> None:
+    query = {"role": "后端开发工程师", "company": None}
+    article = SearchResult(
+        title="AI（人工知能）とは？", url="https://example.com/ai-guide",
+        source_type="job_board", snippet="AI 基础知识与行业趋势",
+    )
+    job = SearchResult(
+        title="后端开发工程师招聘", url="https://careers.example.com/jobs/123",
+        source_type="job_board", snippet="负责服务端系统开发",
+    )
+
+    assert _looks_like_job_search_result(article, query) is False
+    assert _looks_like_job_search_result(job, query) is True
+
+
+def test_career_landing_page_is_not_treated_as_a_job_detail() -> None:
+    assert CompanyCareerConnector is not None
+    from app.connectors.company_career import looks_like_job_link
+
+    assert looks_like_job_link("https://example.com/careers", "公司招聘", ["后端开发"]) is False
+    assert looks_like_job_link("https://example.com/jobs/123", "Java 工程师", ["后端开发"]) is True
+
+
+def test_company_career_uses_tencent_official_job_api(monkeypatch) -> None:
+    connector = CompanyCareerConnector()
+
+    def official_json(url: str, **kwargs):
+        if "/Query?" in url:
+            return {"Code": 200, "Data": {"Posts": [
+                {"PostId": "123", "RecruitPostName": "腾讯云后端开发工程师", "Responsibility": "负责服务端研发"},
+                {"PostId": "999", "RecruitPostName": "高级技术美术", "Responsibility": "负责工具开发"},
+            ]}}
+        return {"Code": 200, "Data": {
+            "RecruitPostName": "腾讯云后端开发工程师", "LocationName": "深圳",
+            "RequireWorkYearsName": "两年以上工作经验", "Responsibility": "负责服务端研发",
+            "Requirement": "熟悉 Python 和 Go",
+        }}
+
+    monkeypatch.setattr(connector, "request_json", official_json)
+    results = asyncio.run(connector.search(SearchQuery(
+        keyword="后端开发", filters={
+            "start_urls": ["https://careers.tencent.com/zh-cn/"],
+            "keywords": ["后端开发"], "max_results": 5,
+        },
+    )))
+    fetched = asyncio.run(connector.fetch(SourceRef(title=results[0].title, url=results[0].url)))
+
+    assert len(results) == 1
+    assert results[0].url == "https://careers.tencent.com/zh-cn/jobdesc.html?postId=123"
+    assert "公司：腾讯" in fetched.text
+    assert "熟悉 Python 和 Go" in fetched.text
+
+
+def test_company_career_uses_meituan_official_job_api(monkeypatch) -> None:
+    connector = CompanyCareerConnector()
+
+    def official_json(url: str, **kwargs):
+        if url.endswith("getJobList"):
+            return {"data": {"list": [{
+                "jobUnionId": "456", "name": "后端开发工程师", "jobDuty": "负责平台研发",
+            }]}}
+        return {"data": {
+            "name": "后端开发工程师", "cityList": [{"name": "北京"}], "workYear": "3年",
+            "jobDuty": "负责平台研发", "jobRequirement": "熟悉 Java 和分布式系统",
+        }}
+
+    monkeypatch.setattr(connector, "request_json", official_json)
+    results = asyncio.run(connector.search(SearchQuery(
+        keyword="后端开发", filters={
+            "start_urls": ["https://zhaopin.meituan.com/"],
+            "keywords": ["后端开发"], "max_results": 5,
+        },
+    )))
+    fetched = asyncio.run(connector.fetch(SourceRef(title=results[0].title, url=results[0].url)))
+
+    assert len(results) == 1
+    assert results[0].url == "https://zhaopin.meituan.com/web/position/detail?jobUnionId=456"
+    assert "公司：美团" in fetched.text
+    assert "熟悉 Java 和分布式系统" in fetched.text
+
+
+def test_company_career_uses_baidu_official_server_data(monkeypatch) -> None:
+    connector = CompanyCareerConnector()
+    list_payload = {
+        "listData": {"listDetailData": [{
+            "postId": "baidu-123", "name": "后端开发工程师",
+            "workContent": "负责服务端研发", "serviceCondition": "熟悉 Go",
+        }, {
+            "postId": "baidu-product", "name": "后端产品经理",
+            "workContent": "负责产品规划", "serviceCondition": "产品经验",
+        }]},
+    }
+    detail_payload = {
+        "detailData": {"postInfo": {
+            "postId": "baidu-123", "name": "后端开发工程师", "workPlace": "北京市",
+            "workYears": "3年以上", "workContent": "负责服务端研发", "serviceCondition": "熟悉 Go",
+        }},
+    }
+
+    def official_html(url: str) -> str:
+        payload = detail_payload if "/detail/" in url else list_payload
+        return f"<script>window.__INITIAL_DATA__ ={json.dumps(payload, ensure_ascii=False)}; window.prefix='/jobs'</script>"
+
+    monkeypatch.setattr(connector, "fetch_html", official_html)
+    results = asyncio.run(connector.search(SearchQuery(
+        keyword="后端开发", filters={
+            "start_urls": ["https://talent.baidu.com/jobs/social"],
+            "roles": ["后端开发"], "keywords": ["后端开发"],
+            "candidate_types": ["社招"], "max_results": 20,
+        },
+    )))
+    fetched = asyncio.run(connector.fetch(SourceRef(title=results[0].title, url=results[0].url)))
+
+    assert len(results) == 1
+    assert results[0].url == "https://talent.baidu.com/jobs/detail/SOCIAL/baidu-123"
+    assert "公司：百度" in fetched.text
+    assert "熟悉 Go" in fetched.text
+
+
+def test_daily_search_plan_includes_enabled_target_companies() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="官网日搜", roles=["后端开发"]))
+    upsert_company(TargetCompanyUpsert(
+        target_id=target.id, name="百度", career_url="https://talent.baidu.com/jobs/social",
+        discovery_status="verified", career_access="public", career_url_source="catalog",
+    ))
+
+    run = create_daily_search_run(DailySearchRunCreateRequest(
+        target_id=target.id, include_public_search=False,
+    ))
+    plan = get_plan(run.plan_id)
+
+    company_steps = [step for step in plan.steps if step.connector_id == "company_career"]
+    assert len(company_steps) == 1
+    assert company_steps[0].query["max_results"] == 5
 
 
 def test_deleting_one_of_two_resumes_with_shared_source_keeps_the_other_readable() -> None:
@@ -2662,10 +2848,11 @@ def test_job_search_agent_builds_company_public_and_platform_steps() -> None:
 
     assert any(step.connector_id == "company_career" for step in plan.steps)
     assert len([step for step in plan.steps if step.connector_id == "web_job_search"]) == 2
+    assert any(step.connector_id == "company_official_browser" for step in plan.steps)
     platform_steps = [step for step in plan.steps if step.connector_id.endswith("_browser")]
-    assert len(platform_steps) == 3
+    assert len(platform_steps) == 4
     assert all(step.requires_user_action for step in platform_steps)
-    assert plan.estimated_pages == 28
+    assert plan.estimated_pages == 32
 
 
 def test_platform_only_search_plan_pauses_for_user_action() -> None:
@@ -2682,6 +2869,31 @@ def test_platform_only_search_plan_pauses_for_user_action() -> None:
     assert executed.status == "waiting_user"
     assert all(step.status == "waiting_user" for step in executed.steps)
     assert all("验证码" in (step.user_action_reason or "") for step in executed.steps)
+
+
+def test_saving_direction_supersedes_old_plan_and_browser_prompts() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="旧方向", roles=["前端开发"]))
+    plan = create_plan(
+        SearchPlanCreateRequest(
+            target_id=target.id, include_public_search=False,
+            platform_modes=["current_page"], platform_connectors=["boss_browser"],
+        )
+    )
+    executed = execute_plan(plan.id)
+    assert executed.status == "waiting_user"
+
+    updated = upsert_target(
+        JobSearchTargetUpsert(name="新方向", roles=["后端开发"], candidate_types=["校招", "实习"]),
+        target.id,
+    )
+
+    assert updated.roles == ["后端开发"]
+    assert get_plan(plan.id).status == "superseded"
+    assert all(step.status == "cancelled" for step in get_plan(plan.id).steps)
+    assert not any(item.id.startswith("browser-ready:") for item in list_action_inbox())
 
 
 def test_company_career_connector_follows_limited_depth_navigation() -> None:

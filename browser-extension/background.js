@@ -123,6 +123,26 @@ function captureQuality(capture, task) {
   return { accepted: true };
 }
 
+function candidateScore(candidate, task) {
+  const title = normalized(candidate.title);
+  const text = normalized(`${candidate.title || ""} ${candidate.snippet || ""}`);
+  const roles = [...(task.query?.roles || []), ...(task.query?.role_aliases || [])]
+    .map(normalized).filter(Boolean);
+  const preferred = (task.query?.keywords || []).map(normalized).filter(Boolean);
+  const excluded = (task.query?.exclude_keywords || []).map(normalized).filter(Boolean);
+  if (excluded.some((item) => text.includes(item))) return -1000;
+  let score = 0;
+  for (const role of roles) {
+    if (title.includes(role)) score += 100;
+    else if (text.includes(role)) score += 35;
+  }
+  for (const keyword of preferred) if (text.includes(keyword)) score += 8;
+  const candidateTypes = task.query?.candidate_types || [];
+  if (candidateTypes.some((item) => text.includes(normalized(item)))) score += 15;
+  if ((task.query?.cities || []).some((item) => text.includes(normalized(item)))) score += 6;
+  return score;
+}
+
 function randomDelay(minimum, maximum) {
   return new Promise((resolve) => setTimeout(resolve, minimum + Math.floor(Math.random() * (maximum - minimum + 1))));
 }
@@ -147,8 +167,12 @@ async function runListTask(tab, task) {
     const listUrl = (await chrome.tabs.get(tab.id)).url;
     const state = await send(tab.id, { type: "DETECT_STATE", platform: task.platform });
     if (state?.blocking) return pause(task, state.blocking.reason, state.blocking.message);
-    const list = await send(tab.id, { type: "COLLECT_LINKS", platform: task.platform });
-    const links = (list?.links || []).filter((url) => !seen.has(url));
+    const list = await send(tab.id, { type: "COLLECT_CANDIDATES", platform: task.platform });
+    const candidates = (list?.candidates || [])
+      .filter((item) => item?.url && !seen.has(item.url))
+      .sort((left, right) => task.platform === "company_official"
+        ? candidateScore(right, task) - candidateScore(left, task) : 0);
+    const links = candidates.map((item) => item.url);
     await heartbeat(task, page, seen.size + links.length);
     if (!links.length) {
       return pause(task, "layout_changed", "没有识别到岗位链接；请确认当前是搜索结果页。", { url: listUrl });
@@ -171,6 +195,50 @@ async function runListTask(tab, task) {
     page += 1;
   }
   return { ok: true, captured: capturedCount, skipped: skippedCount, pages: page };
+}
+
+async function runCompanyOfficialTask(tab, task) {
+  const terms = [...new Set([...(task.query?.roles || []), ...(task.query?.role_aliases || [])]
+    .map((item) => String(item || "").trim()).filter(Boolean))];
+  if (!terms.length) terms.push("");
+  const candidates = new Map();
+  let searches = 0;
+  for (const term of terms) {
+    if (searches > 0 && task.query?.source_url) {
+      await navigate(tab.id, task.query.source_url);
+      tab = await chrome.tabs.get(tab.id);
+    }
+    const prepared = await send(tab.id, {
+      type: "PREPARE_SEARCH", platform: task.platform,
+      query: { ...task.query, roles: term ? [term] : [], role_aliases: [] }
+    });
+    if (prepared?.blocking) return pause(task, prepared.blocking.reason, prepared.blocking.message);
+    if (prepared?.ok && prepared.auto_submitted) await randomDelay(1800, 3000);
+    const list = await send(tab.id, { type: "COLLECT_CANDIDATES", platform: task.platform });
+    for (const item of list?.candidates || []) {
+      if (item?.url && !candidates.has(item.url)) candidates.set(item.url, item);
+    }
+    searches += 1;
+    await heartbeat(task, searches, candidates.size);
+    // Without a search box this is a plain visible list; repeating the same
+    // page for every alias would add no coverage.
+    if (!prepared?.ok) break;
+  }
+  const ranked = [...candidates.values()]
+    .sort((left, right) => candidateScore(right, task) - candidateScore(left, task))
+    .slice(0, task.max_jobs);
+  if (!ranked.length) {
+    return pause(task, "layout_changed", "官网已打开，但没有识别到职位列表。请确认招聘类型或当前页面。", { url: tab.url });
+  }
+  let capturedCount = 0;
+  let skippedCount = 0;
+  for (const item of ranked) {
+    const captured = await captureInBackground(item.url, task);
+    if (!captured.ok) return captured;
+    if (captured.skipped) skippedCount += 1; else capturedCount += 1;
+    await randomDelay(1800, 3600);
+  }
+  return { ok: true, captured: capturedCount, skipped: skippedCount, pages: searches };
 }
 
 async function runTask(task) {
@@ -196,7 +264,9 @@ async function runTask(task) {
     if (result.ok) await api(`/browser/tasks/${task.id}/complete`, { method: "POST", body: JSON.stringify({ status: "completed", message: "当前资料已保存。" }) });
     return result;
   }
-  const result = await runListTask(tab, task);
+  const result = task.platform === "company_official"
+    ? await runCompanyOfficialTask(tab, task)
+    : await runListTask(tab, task);
   if (result.ok) {
     await api(`/browser/tasks/${task.id}/complete`, {
       method: "POST", body: JSON.stringify({ status: "completed", message: `完成 ${result.pages} 页采集，保存 ${result.captured} 个相关岗位，过滤 ${result.skipped} 个无关或无效页面。` })

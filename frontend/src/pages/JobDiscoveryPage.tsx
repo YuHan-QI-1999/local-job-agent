@@ -6,12 +6,17 @@ type Job = {
   skills: string[]; source_url?: string | null; status: string; review_status?: string;
   first_seen_at?: string | null; description?: string;
 };
-type Direction = { id: string; name: string; company_preferences: string[]; roles: string[]; cities: string[]; locked_keywords: string[]; exclude_keywords: string[]; search_mode: string };
+type Direction = {
+  id: string; name: string; company_preferences: string[]; roles: string[]; role_aliases: string[];
+  cities: string[]; locked_keywords: string[]; exclude_keywords: string[]; search_mode: string;
+  candidate_types?: string[]; experiences?: string[];
+};
 type Company = {
   id: string; target_id?: string | null; name: string; aliases: string[];
   official_url?: string | null; career_url?: string | null; fit_reason?: string | null;
   fit_score: number; discovery_status: string;
   career_access: "public" | "login_required" | "mixed" | "unknown";
+  last_error?: string | null;
 };
 type PlanStep = { id: string; label: string; status: string; result_count: number; requires_user_action: boolean; user_action_reason?: string | null; error?: string | null };
 type Plan = { id: string; name: string; status: string; estimated_pages: number; steps: PlanStep[] };
@@ -66,7 +71,7 @@ export function JobDiscoveryPage(props: Props) {
   const directionCompanies = useMemo(() => props.companies.filter(item => !item.target_id || item.target_id === direction?.id), [props.companies, direction?.id]);
   const companyJobGroups = useMemo(() => directionCompanies.map(company => ({
     company,
-    recommendations: props.recommendations.filter(item => companyMatches(item.job.company_name_raw, company)).slice(0, 5),
+    recommendations: props.recommendations.filter(item => officialCompanyJobMatches(item.job, company)).slice(0, 5),
   })), [directionCompanies, props.recommendations]);
   const groupedJobIds = useMemo(() => new Set(companyJobGroups.flatMap(group => group.recommendations.map(item => item.job.id))), [companyJobGroups]);
   const visible = useMemo(() => mode === "inbox" ? props.recommendations.map(item => item.job).filter(job => !groupedJobIds.has(job.id)) : props.jobs.filter(job => mode === "all" || (job.review_status || "inbox") === mode), [props.jobs, props.recommendations, mode, groupedJobIds]);
@@ -74,14 +79,19 @@ export function JobDiscoveryPage(props: Props) {
   const waitingTasks = props.browserTasks.filter(task => task.status === "waiting_user");
   const readyTasks = props.browserTasks.filter(task => task.status === "ready");
   const browserConnected = props.pairingStatus.state === "connected";
+  const isSafari = typeof navigator !== "undefined"
+    && /Safari/i.test(navigator.userAgent)
+    && !/(Chrome|Chromium|CriOS|Edg)/i.test(navigator.userAgent);
   const verifiedCompanies = directionCompanies.filter(company => company.discovery_status === "verified" || company.career_url);
   const queuedCompanies = directionCompanies.filter(company => ["suggested", "searching"].includes(company.discovery_status));
   const failedCompanies = directionCompanies.filter(company => ["failed", "unverified"].includes(company.discovery_status));
   const loginCompanies = directionCompanies.filter(company => company.career_access === "login_required" && company.career_url);
   const companyJobCount = companyJobGroups.reduce((sum, group) => sum + group.recommendations.length, 0);
   const firstLoginCompany = loginCompanies[0];
+  const previousLocalSearchFailure = props.plans.some(plan => plan.steps.some(step => /connection refused|Errno 61/i.test(step.error || "")));
+  const searchedRoleNames = direction ? Array.from(new Set([...direction.roles, ...direction.role_aliases])) : [];
   const flowSteps = [
-    { number: "01", title: "确认目标", detail: !direction ? "先说明公司类型和岗位" : hasCompanyPreference ? `${direction.name} · ${direction.company_preferences.join("、")}` : "还需填写目标公司偏好", state: hasCompanyPreference ? "done" : "active" },
+    { number: "01", title: "确认目标", detail: !direction ? "先说明公司类型和岗位" : hasCompanyPreference ? `${direction.company_preferences.join("、")} · ${searchedRoleNames.length} 个岗位名` : "还需填写目标公司偏好", state: hasCompanyPreference ? "done" : "active" },
     { number: "02", title: "生成公司池", detail: directionCompanies.length ? `${directionCompanies.length} 家候选公司` : "AI 结合方向与简历推荐", state: !hasCompanyPreference ? "pending" : directionCompanies.length ? "done" : "active" },
     { number: "03", title: "核对招聘官网", detail: queuedCompanies.length ? `${queuedCompanies.length} 家正在排队核对` : verifiedCompanies.length ? `${verifiedCompanies.length} 个入口可打开` : failedCompanies.length ? `${failedCompanies.length} 家需要重试` : "验证入口并处理登录", state: !directionCompanies.length ? "pending" : queuedCompanies.length ? "active" : verifiedCompanies.length ? "done" : "attention" },
     { number: "04", title: "查看匹配岗位", detail: companyJobCount ? `${companyJobCount} 个官网岗位已排序` : "每家公司最多保留 5 个", state: !verifiedCompanies.length ? "pending" : companyJobCount ? "done" : "active" },
@@ -122,7 +132,7 @@ export function JobDiscoveryPage(props: Props) {
           !directionCompanies.length && !direction.company_preferences.length ? <><strong>先填写目标公司偏好</strong><p>可以填公司类型或具体公司，例如“互联网中厂、AI 创业公司、小红书”。</p><button onClick={props.onDirections}>去填写公司偏好</button></> :
           !directionCompanies.length ? <><strong>生成第一批目标公司</strong><p>系统会按“{direction.company_preferences.join("、")}”和当前简历挑选公司，并为每家公司建立官网检索任务。</p><button onClick={() => props.onDiscoverCompanies(direction.id)}>按公司偏好找公司</button></> :
           firstLoginCompany ? <><strong>先完成需要登录的官网</strong><p>{loginCompanies.length} 个入口需要你亲自登录。系统不会读取或保存账号密码。</p><a className="button-link" href={firstLoginCompany.career_url!} target="_blank" rel="noreferrer">打开 {firstLoginCompany.name} 招聘官网 ↗</a></> :
-          !verifiedCompanies.length && failedCompanies.length ? <><strong>这一轮没有确认到可信入口</strong><p>可以重新检索；系统会继续排除招聘平台聚合页，只保留公司自己的招聘站点。</p><button onClick={() => props.onDiscoverCompanies(direction.id)}>重新核对招聘官网</button></> :
+          !verifiedCompanies.length && failedCompanies.length ? <><strong>{previousLocalSearchFailure ? "上轮失败是因为本地搜索服务未启动" : "这一轮没有确认到可信入口"}</strong><p>{previousLocalSearchFailure ? "现在已经支持自动切换公网备用搜索，并会优先使用已核对的官方入口。" : "可以重新检索；系统会继续排除招聘平台聚合页，只保留公司自己的招聘站点。"}</p><button onClick={() => props.onDiscoverCompanies(direction.id)}>用新方式重新检索</button></> :
           !companyJobCount ? <><strong>入口已找到，等待岗位入库</strong><p>{verifiedCompanies.length} 个招聘入口可用。公开页面会继续自动采集，也可以主动再运行一轮。</p><button disabled={props.busy} onClick={() => props.onStartDaily(direction.id)}>{props.busy ? "正在安排…" : "继续检索岗位"}</button></> :
           <><strong>先看每家公司的前 5 名</strong><p>共 {companyJobCount} 个官网岗位已按相关性排序，再决定哪些值得深入分析。</p><a className="button-link" href="#company-job-results">查看官网岗位 ↓</a></>}
           <small className="career-safety-note">不会自动登录、绕过验证码或替你投递</small>
@@ -131,7 +141,7 @@ export function JobDiscoveryPage(props: Props) {
 
       <section className="company-discovery-board" id="company-entry-table">
         <header>
-          <div><span className="eyebrow">第一步 · 锁定公司入口</span><h2>目标公司招聘官网</h2><p>AI 按当前方向生成公司池；招聘入口通过公开搜索结果确认后才写入。需要登录的入口可以直接在这里逐一打开。</p></div>
+          <div><span className="eyebrow">第一步 · 锁定公司入口</span><h2>目标公司招聘官网</h2><p>AI 按当前方向生成公司池；本轮同时搜索：{searchedRoleNames.join("、") || "尚未设置岗位"}{direction?.candidate_types?.length ? `；${direction.candidate_types.join("、")}` : ""}。</p></div>
           <button disabled={!direction || props.discoveringCompanies} onClick={() => direction && (hasCompanyPreference ? props.onDiscoverCompanies(direction.id) : props.onDirections())}>{props.discoveringCompanies ? "正在生成公司池并核对官网…" : !hasCompanyPreference ? "先填写公司偏好" : directionCompanies.length ? "重新按偏好检索公司" : "AI 按公司偏好检索"}</button>
         </header>
         {directionCompanies.length > 0 ? <div className="company-table-wrap"><table className="company-entry-table">
@@ -139,7 +149,7 @@ export function JobDiscoveryPage(props: Props) {
           <tbody>{companyJobGroups.map(({ company, recommendations }) => <tr key={company.id}>
             <td><strong>{company.name}</strong><small>{company.fit_reason || "符合当前目标方向"}</small></td>
             <td><span className="company-fit-score">{Math.round(company.fit_score)}%</span></td>
-            <td>{company.career_url ? <a href={company.career_url} target="_blank" rel="noreferrer">{company.career_access === "login_required" ? "登录招聘官网" : "打开招聘官网"} ↗</a> : company.official_url ? <a href={company.official_url} target="_blank" rel="noreferrer">打开公司官网 ↗</a> : <span className={`verification-state ${company.discovery_status}`}>{companyStatus(company.discovery_status)}</span>}</td>
+            <td>{company.career_url ? <a href={company.career_url} target="_blank" rel="noreferrer">{company.career_access === "login_required" ? "登录招聘官网" : "打开招聘官网"} ↗</a> : company.official_url ? <a href={company.official_url} target="_blank" rel="noreferrer">打开公司官网 ↗</a> : <span className={`verification-state ${company.discovery_status}`}>{companyStatus(company.discovery_status)}{company.last_error && <small>{friendlyCompanyError(company.last_error)}</small>}</span>}</td>
             <td><span className={`access-badge ${company.career_access}`}>{accessLabel(company.career_access)}</span></td>
             <td><strong>{recommendations.length}</strong><small> / 最多展示 5 个</small></td>
           </tr>)}</tbody>
@@ -163,6 +173,9 @@ export function JobDiscoveryPage(props: Props) {
         {browserConnected ? <>
           <header><span className="connection-lamp">●</span><div><small>浏览器扩展已连接</small><h2>现在直接执行，不再填写口令</h2><p>{props.pairingStatus.last_seen_at ? `最近连接：${new Date(props.pairingStatus.last_seen_at).toLocaleString("zh-CN")}` : "连接凭证已保存在扩展本地。"}</p></div></header>
           <ol><li><span>1</span><div><strong>打开并登录招聘平台</strong><small>{Array.from(new Set(readyTasks.map(task => platformName(task.platform)))).join("、")}</small></div></li><li><span>2</span><div><strong>点击扩展里的“执行下一个任务”</strong><small>扩展会领取这里排好的任务；遇到验证码或风控会停下来等你。</small></div></li></ol>
+        </> : isSafari ? <>
+          <header><span className="connection-lamp">!</span><div><small>当前浏览器不能运行项目扩展</small><h2>请用 Chrome 或 Edge 打开本地应用</h2><p>这份扩展是 Chromium Manifest V3 扩展，Safari 无法直接加载。招聘官网表格仍可在 Safari 查看，但动态官网采集需要在 Chrome/Edge 中执行。</p></div></header>
+          <ol><li><span>1</span><div><strong>用 Chrome/Edge 打开当前地址</strong><small>{window.location.href}</small></div></li><li><span>2</span><div><strong>加载项目 browser-extension 文件夹</strong><small>连接成功后，当前排队任务会继续保留，不需要重新检索。</small></div></li></ol>
         </> : <>
           <header><span className="connection-lamp">1×</span><div><small>仅首次设置</small><h2>连接一次，以后直接执行</h2><p>连接口令只用于授权本机扩展，不是招聘平台账号或密码。</p></div></header>
           {props.pairing ? <div className="pairing-once">
@@ -250,5 +263,21 @@ function companyMatches(value: string | null | undefined, company: Company) {
     return candidate && (jobCompany.includes(candidate) || candidate.includes(jobCompany));
   });
 }
+
+function officialCompanyJobMatches(job: Job, company: Company) {
+  if (!companyMatches(job.company_name_raw, company) || !job.source_url || !company.career_url) return false;
+  try {
+    const sourceHost = new URL(job.source_url).hostname.toLowerCase();
+    const careerHost = new URL(company.career_url).hostname.toLowerCase();
+    return sourceHost === careerHost || sourceHost.endsWith(`.${careerHost}`);
+  } catch {
+    return false;
+  }
+}
 function companyStatus(value: string) { return ({ suggested: "等待检索", searching: "正在核对", verified: "已确认", unverified: "未找到可信入口", failed: "本轮检索失败" } as Record<string, string>)[value] || value; }
 function accessLabel(value: Company["career_access"]) { return ({ public: "可直接浏览", login_required: "需要登录", mixed: "部分需登录", unknown: "待确认" } as Record<string, string>)[value]; }
+function friendlyCompanyError(value: string) {
+  if (/connection refused|Errno 61/i.test(value)) return "本地搜索服务未启动，系统将尝试公网备用搜索";
+  if (/公开搜索不可用/.test(value)) return "本地与公网备用搜索均不可用，请检查网络后重试";
+  return value.length > 80 ? `${value.slice(0, 80)}…` : value;
+}

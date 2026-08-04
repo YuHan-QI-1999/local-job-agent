@@ -33,11 +33,15 @@ PLATFORM_DOMAINS = {
     "liepin": ("liepin.com",),
     "zhaopin": ("zhaopin.com",),
     "nowcoder": ("nowcoder.com",),
+    # Domains are supplied per task and verified against the company's saved
+    # career URL; this platform is intentionally not tied to one vendor.
+    "company_official": (),
 }
 CONNECTOR_TO_PLATFORM = {
     "boss_browser": "boss",
     "liepin_browser": "liepin",
     "zhaopin_browser": "zhaopin",
+    "company_official_browser": "company_official",
 }
 SUPPORTED_MODES = {"condition_form", "search_url", "current_page"}
 
@@ -300,7 +304,7 @@ def complete_task(task_id: str, pairing_id: str, status: str, message: str | Non
 
 def capture_job(task_id: str, pairing_id: str, payload: BrowserCaptureRequest) -> BrowserCaptureResponse:
     task = _require_task_owner(task_id, pairing_id)
-    _validate_platform_url(task.platform, payload.source_url)
+    _validate_platform_url(task.platform, payload.source_url, task.query)
     capture_id = f"bcapture_{uuid.uuid4().hex[:16]}"
     metadata = {
         **payload.metadata,
@@ -314,12 +318,16 @@ def capture_job(task_id: str, pairing_id: str, payload: BrowserCaptureRequest) -
     is_interview = artifact_kind == "interview_experience"
     if not is_interview:
         _validate_job_capture_quality(payload, task.query)
+    company_name = str(task.query.get("company_name") or "").strip()
+    capture_text = payload.text
+    if task.platform == "company_official" and company_name:
+        capture_text = f"{payload.title}\n公司：{company_name}\n{payload.text}"
     evidence = import_fetch_result(
         RawFetchResult(
             title=payload.title,
-            text=payload.text,
+            text=capture_text,
             source_url=payload.source_url,
-            source_type="forum_interview" if is_interview else "job_board",
+            source_type="forum_interview" if is_interview else "company_career" if task.platform == "company_official" else "job_board",
             item_type="interview_exp" if is_interview else "job_post",
             metadata=metadata,
             raw_content=payload.html,
@@ -528,11 +536,15 @@ def _sync_daily_run(conn, plan_id: str, plan_status: str, finished_at: str | Non
     )
 
 
-def _validate_platform_url(platform: str, url: str) -> None:
+def _validate_platform_url(platform: str, url: str, query: dict | None = None) -> None:
     parsed = urllib.parse.urlparse(url)
     hostname = (parsed.hostname or "").lower()
-    if parsed.scheme not in {"http", "https"} or not any(
-        hostname == domain or hostname.endswith(f".{domain}") for domain in PLATFORM_DOMAINS[platform]
+    domains = PLATFORM_DOMAINS[platform]
+    if platform == "company_official":
+        career_host = (urllib.parse.urlparse(str((query or {}).get("career_url") or "")).hostname or "").lower()
+        domains = tuple(filter(None, [career_host, *((query or {}).get("allowed_domains") or [])]))
+    if parsed.scheme not in {"http", "https"} or not domains or not any(
+        hostname == domain or hostname.endswith(f".{domain}") for domain in domains
     ):
         raise ValueError(f"capture URL is not an allowed {platform} domain")
 

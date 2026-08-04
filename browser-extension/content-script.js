@@ -22,6 +22,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return { ok: true, blocking, is_detail: adapter.isDetailUrl(), links: adapter.collectJobLinks().length };
       case "COLLECT_LINKS":
         return { ok: true, links: adapter.collectJobLinks() };
+      case "COLLECT_CANDIDATES":
+        return { ok: true, candidates: adapter.collectJobCandidates() };
       case "CAPTURE_DETAIL":
         return { ok: true, capture: adapter.captureDetail() };
       case "PREPARE_SEARCH":

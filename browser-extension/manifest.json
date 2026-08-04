@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Local Job Agent Browser Bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Run user-approved job searches in already signed-in browser tabs and save evidence locally.",
   "permissions": ["activeTab", "tabs", "storage", "scripting"],
   "host_permissions": [
@@ -10,7 +10,8 @@
     "https://*.zhipin.com/*",
     "https://*.liepin.com/*",
     "https://*.zhaopin.com/*",
-    "https://*.nowcoder.com/*"
+    "https://*.nowcoder.com/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -25,7 +26,8 @@
         "https://*.zhipin.com/*",
         "https://*.liepin.com/*",
         "https://*.zhaopin.com/*",
-        "https://*.nowcoder.com/*"
+        "https://*.nowcoder.com/*",
+        "https://*/*"
       ],
       "js": [
         "adapters/base.js",
@@ -33,6 +35,7 @@
         "adapters/liepin.js",
         "adapters/zhaopin.js",
         "adapters/nowcoder.js",
+        "adapters/company_official.js",
         "content-script.js"
       ],
       "run_at": "document_idle"
