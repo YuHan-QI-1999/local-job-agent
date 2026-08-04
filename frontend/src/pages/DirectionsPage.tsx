@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 
 type Direction = {
-  id: string; name: string; roles: string[]; cities: string[]; role_aliases: string[];
+  id: string; name: string; company_preferences: string[]; roles: string[]; cities: string[]; role_aliases: string[];
   locked_keywords: string[]; suggested_keywords: string[]; exclude_keywords: string[];
   search_mode: "strict" | "balanced" | "explore"; enabled: boolean;
 };
@@ -24,7 +24,7 @@ type Props = {
   draft: Record<string, string>;
   suggestions: Suggestion[];
   intent: SearchIntent | null;
-  preview: { queries: string[]; exclude_keywords: string[]; search_mode: string } | null;
+  preview: { platform_queries: string[]; public_queries: string[]; queries: string[]; exclude_keywords: string[]; search_mode: string } | null;
   automation: { enabled: boolean; run_time_local: string; include_public_search: boolean; include_platform_search: boolean; last_run_at?: string | null; next_run_at?: string | null; last_status?: string | null; last_error?: string | null; updated_at?: string } | null;
   busy: string;
   onSelect: (id: string) => void;
@@ -135,6 +135,7 @@ export function DirectionsPage(props: Props) {
               <label>方向名称<input value={props.draft.name || ""} onChange={event => props.onDraft("name", event.target.value)} placeholder="例如：上海 Java 后端" /></label>
               <label>核心岗位词<input value={props.draft.roles || ""} onChange={event => props.onDraft("roles", event.target.value)} placeholder="Java 后端，后端开发工程师" /><small>这是搜索边界，至少填写一个。用逗号分隔。</small></label>
               <label>城市<input value={props.draft.cities || ""} onChange={event => props.onDraft("cities", event.target.value)} placeholder="上海，杭州" /></label>
+              <label className="company-preference-field">目标公司偏好<textarea value={props.draft.companyPreferences || ""} onChange={event => props.onDraft("companyPreferences", event.target.value)} placeholder="互联网大厂，互联网中厂，成长期 AI 公司，字节跳动，小红书，不考虑外包公司" /><small>公司类型和具体公司都可以填。生成公司池时会优先读取这里，不必藏在岗位描述里。</small></label>
               <label>必须包含<input value={props.draft.locked || ""} onChange={event => props.onDraft("locked", event.target.value)} placeholder="Java，Spring Boot" /></label>
               <label>优先包含<input value={props.draft.include || ""} onChange={event => props.onDraft("include", event.target.value)} placeholder="微服务，支付系统" /></label>
               <label>排除关键词<input value={props.draft.exclude || ""} onChange={event => props.onDraft("exclude", event.target.value)} placeholder="外包，销售，保险" /></label>
@@ -158,7 +159,10 @@ export function DirectionsPage(props: Props) {
             </div>
             {props.preview && <details className="search-preview" open>
               <summary>查看系统实际会搜索什么</summary>
-              <div>{props.preview.queries.slice(0, 12).map(query => <code key={query}>{query}</code>)}</div>
+              <div className="search-preview-groups">
+                <section><header><strong>招聘平台内关键词</strong><small>BOSS、猎聘、智联</small></header><div>{props.preview.platform_queries.slice(0, 12).map(query => <code key={query}>{query}</code>)}</div><p>城市、经验、求职类型等通过招聘网站的筛选项处理，不拼入关键词，也不添加“招聘”。</p></section>
+                <section><header><strong>公开网页搜索词</strong><small>招聘官网与公开岗位页</small></header><div>{props.preview.public_queries.slice(0, 12).map(query => <code key={query}>{query}</code>)}</div><p>公开网页搜索会保留城市和“招聘”，用来定位公司招聘官网与岗位页。</p></section>
+              </div>
               {props.preview.exclude_keywords.length > 0 && <p>结果整理时排除：{props.preview.exclude_keywords.join("、")}</p>}
               <small>这里显示上次保存后的搜索边界；修改后保存即可更新。</small>
             </details>}

@@ -428,7 +428,7 @@ type BrowserAssistRecord = {
 };
 
 type JobSearchTarget = {
-  id: string; name: string; preference_text?: string | null; roles: string[]; cities: string[]; salary_min_k?: number | null;
+  id: string; name: string; preference_text?: string | null; company_preferences: string[]; roles: string[]; cities: string[]; salary_min_k?: number | null;
   salary_max_k?: number | null; experience?: string | null; experiences: string[]; education?: string | null;
   candidate_type?: string | null; candidate_types: string[]; job_type?: string | null; include_keywords: string[];
   industries: string[]; company_sizes: string[]; work_modes: string[];
@@ -457,7 +457,7 @@ type JobRecommendation = {
   duplicate: { possible: boolean; related_job_ids: string[]; reason?: string | null };
 };
 
-type SearchTermPreview = { target_id: string; search_mode: string; core_roles: string[]; accepted_aliases: string[]; keywords: string[]; exclude_keywords: string[]; queries: string[] };
+type SearchTermPreview = { target_id: string; search_mode: string; core_roles: string[]; accepted_aliases: string[]; keywords: string[]; exclude_keywords: string[]; platform_queries: string[]; public_queries: string[]; queries: string[] };
 
 type DailySearchRun = { id: string; target_id: string; plan_id: string; status: string; summary: string; created_at: string; started_at?: string | null; finished_at?: string | null };
 type ActionInboxItem = { id: string; kind: string; title: string; detail: string; action_label: string; action_view: string; related_id?: string | null; priority: number };
@@ -703,6 +703,7 @@ function App() {
   const [memoryNote, setMemoryNote] = useState("");
   const [targetName, setTargetName] = useState("");
   const [targetPreferenceText, setTargetPreferenceText] = useState("");
+  const [targetCompanyPreferences, setTargetCompanyPreferences] = useState("");
   const [directionIntent, setDirectionIntent] = useState<SearchIntent | null>(null);
   const [targetRoles, setTargetRoles] = useState("");
   const [targetCities, setTargetCities] = useState("");
@@ -1361,6 +1362,7 @@ function App() {
 
   function applyDirectionDraft(target: JobSearchTarget) {
     setTargetName(target.name); setTargetPreferenceText(target.preference_text || ""); setTargetRoles(target.roles.join(", ")); setTargetCities(target.cities.join(", "));
+    setTargetCompanyPreferences((target.company_preferences || []).join(", "));
     setTargetInclude(target.include_keywords.join(", ")); setTargetExclude(target.exclude_keywords.join(", "));
     setTargetRoleAliases(target.role_aliases.join(", ")); setTargetLocked(target.locked_keywords.join(", "));
     setTargetSuggested(target.suggested_keywords.join(", ")); setTargetSearchMode(target.search_mode);
@@ -1380,7 +1382,7 @@ function App() {
       const saved = await api<JobSearchTarget>(path, {
       method: activeDirectionId ? "PUT" : "POST",
       body: JSON.stringify({
-        name: targetName, preference_text: targetPreferenceText || null, roles: splitValues(targetRoles), cities: splitValues(targetCities),
+        name: targetName, preference_text: targetPreferenceText || null, company_preferences: splitValues(targetCompanyPreferences), roles: splitValues(targetRoles), cities: splitValues(targetCities),
         salary_min_k: targetSalaryMin ? Number(targetSalaryMin) : null,
         salary_max_k: targetSalaryMax ? Number(targetSalaryMax) : null,
         experience: splitValues(targetExperience)[0] || null, experiences: splitValues(targetExperience), education: targetEducation || null,
@@ -1412,7 +1414,7 @@ function App() {
   }
 
   function newDirection() {
-    setActiveDirectionId(""); setTargetName("新的求职方向"); setTargetPreferenceText(""); setDirectionIntent(null); setTargetRoles(""); setTargetCities("");
+    setActiveDirectionId(""); setTargetName("新的求职方向"); setTargetPreferenceText(""); setTargetCompanyPreferences(""); setDirectionIntent(null); setTargetRoles(""); setTargetCities("");
     setTargetInclude(""); setTargetExclude(""); setTargetRoleAliases(""); setTargetLocked(""); setTargetSuggested("");
     setTargetSalaryMin(""); setTargetSalaryMax(""); setTargetExperience(""); setTargetEducation("");
     setTargetIndustries(""); setTargetCompanySizes(""); setTargetWorkModes("");
@@ -1947,7 +1949,7 @@ function App() {
         activeId={activeDirectionId}
         selectedResumeId={selectedResume}
         draft={{
-          name: targetName, preferenceText: targetPreferenceText, roles: targetRoles, cities: targetCities, include: targetInclude,
+          name: targetName, preferenceText: targetPreferenceText, companyPreferences: targetCompanyPreferences, roles: targetRoles, cities: targetCities, include: targetInclude,
           locked: targetLocked, exclude: targetExclude, aliases: targetRoleAliases,
           suggested: targetSuggested, searchMode: targetSearchMode,
           salaryMin: targetSalaryMin, salaryMax: targetSalaryMax, experience: targetExperience,
@@ -1964,7 +1966,7 @@ function App() {
         onResume={setSelectedResume}
         onDraft={(field, value) => {
           const setters: Record<string, (next: any) => void> = {
-            name: setTargetName, preferenceText: setTargetPreferenceText, roles: setTargetRoles, cities: setTargetCities, include: setTargetInclude,
+            name: setTargetName, preferenceText: setTargetPreferenceText, companyPreferences: setTargetCompanyPreferences, roles: setTargetRoles, cities: setTargetCities, include: setTargetInclude,
             locked: setTargetLocked, exclude: setTargetExclude, aliases: setTargetRoleAliases,
             suggested: setTargetSuggested, searchMode: setTargetSearchMode,
             salaryMin: setTargetSalaryMin, salaryMax: setTargetSalaryMax,

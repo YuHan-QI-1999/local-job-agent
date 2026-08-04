@@ -728,6 +728,8 @@ button.source-card:hover { border-color: #8da5b0; background: #eef4f6; color: va
 .direction-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 15px; }
 .direction-fields label:nth-child(2) { grid-column: span 2; }
 .direction-fields label small { color: #87949b; font-weight: 400; }
+.direction-fields .company-preference-field { grid-column: 1 / -1; }
+.company-preference-field textarea { min-height: 84px; resize: vertical; }
 .locked-preview { margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--line); }
 .locked-preview > span { display: block; margin-bottom: 10px; color: var(--slate); font-size: 10px; }
 .locked-preview mark small { padding-left: 6px; border-left: 1px solid #b9c8ce; color: #567281; font-size: 8px; }
@@ -739,7 +741,12 @@ button.source-card:hover { border-color: #8da5b0; background: #eef4f6; color: va
 .search-mode-grid small { margin-top: 7px; color: var(--slate); line-height: 1.5; }
 .search-preview { margin-top: 16px; border-top: 1px solid var(--line); }
 .search-preview summary { padding: 14px 0; color: var(--blue-deep); font-size: 11px; font-weight: 750; cursor: pointer; }
-.search-preview > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.search-preview-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.search-preview-groups > section { padding: 12px; border: 1px solid var(--line); background: #f7f9fa; }
+.search-preview-groups header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 9px; }
+.search-preview-groups header strong { color: var(--ink); font-size: 11px; }
+.search-preview-groups header small { margin: 0; white-space: nowrap; }
+.search-preview-groups section > div { display: grid; gap: 6px; }
 .search-preview code { padding: 8px 10px; border-left: 2px solid #87a2ae; background: #edf2f4; color: #355467; font-size: 10px; line-height: 1.5; word-break: break-word; }
 .search-preview p, .search-preview small { display: block; margin: 10px 0 0; color: var(--slate); font-size: 10px; }
 .suggestion-actions { display: flex; gap: 8px; }
@@ -1071,7 +1078,7 @@ button.source-card:hover { border-color: #8da5b0; background: #eef4f6; color: va
   .intent-input-row, .intent-receipt > div { grid-template-columns: 1fr; }
   .intent-receipt > header { grid-template-columns: 1fr; }
   .intent-receipt section { border-right: 0; border-bottom: 1px solid var(--line); }
-  .search-preview > div { grid-template-columns: 1fr; }
+  .search-preview-groups { grid-template-columns: 1fr; }
   .direction-fields label:nth-child(2) { grid-column: auto; }
   .direction-savebar { position: static; align-items: stretch; flex-direction: column; }
   .recommendation-run { flex-basis: auto; }

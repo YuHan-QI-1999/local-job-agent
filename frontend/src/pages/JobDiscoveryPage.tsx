@@ -6,7 +6,7 @@ type Job = {
   skills: string[]; source_url?: string | null; status: string; review_status?: string;
   first_seen_at?: string | null; description?: string;
 };
-type Direction = { id: string; name: string; roles: string[]; cities: string[]; locked_keywords: string[]; exclude_keywords: string[]; search_mode: string };
+type Direction = { id: string; name: string; company_preferences: string[]; roles: string[]; cities: string[]; locked_keywords: string[]; exclude_keywords: string[]; search_mode: string };
 type Company = {
   id: string; target_id?: string | null; name: string; aliases: string[];
   official_url?: string | null; career_url?: string | null; fit_reason?: string | null;
@@ -62,6 +62,7 @@ export function JobDiscoveryPage(props: Props) {
   const [working, setWorking] = useState("");
   const [copied, setCopied] = useState("");
   const direction = props.targets.find(item => item.id === props.activeDirectionId) || props.targets[0];
+  const hasCompanyPreference = Boolean(direction?.company_preferences.length);
   const directionCompanies = useMemo(() => props.companies.filter(item => !item.target_id || item.target_id === direction?.id), [props.companies, direction?.id]);
   const companyJobGroups = useMemo(() => directionCompanies.map(company => ({
     company,
@@ -80,8 +81,8 @@ export function JobDiscoveryPage(props: Props) {
   const companyJobCount = companyJobGroups.reduce((sum, group) => sum + group.recommendations.length, 0);
   const firstLoginCompany = loginCompanies[0];
   const flowSteps = [
-    { number: "01", title: "确认目标", detail: direction ? direction.name : "先说明公司类型和岗位", state: direction ? "done" : "active" },
-    { number: "02", title: "生成公司池", detail: directionCompanies.length ? `${directionCompanies.length} 家候选公司` : "AI 结合方向与简历推荐", state: !direction ? "pending" : directionCompanies.length ? "done" : "active" },
+    { number: "01", title: "确认目标", detail: !direction ? "先说明公司类型和岗位" : hasCompanyPreference ? `${direction.name} · ${direction.company_preferences.join("、")}` : "还需填写目标公司偏好", state: hasCompanyPreference ? "done" : "active" },
+    { number: "02", title: "生成公司池", detail: directionCompanies.length ? `${directionCompanies.length} 家候选公司` : "AI 结合方向与简历推荐", state: !hasCompanyPreference ? "pending" : directionCompanies.length ? "done" : "active" },
     { number: "03", title: "核对招聘官网", detail: queuedCompanies.length ? `${queuedCompanies.length} 家正在排队核对` : verifiedCompanies.length ? `${verifiedCompanies.length} 个入口可打开` : failedCompanies.length ? `${failedCompanies.length} 家需要重试` : "验证入口并处理登录", state: !directionCompanies.length ? "pending" : queuedCompanies.length ? "active" : verifiedCompanies.length ? "done" : "attention" },
     { number: "04", title: "查看匹配岗位", detail: companyJobCount ? `${companyJobCount} 个官网岗位已排序` : "每家公司最多保留 5 个", state: !verifiedCompanies.length ? "pending" : companyJobCount ? "done" : "active" },
   ];
@@ -118,7 +119,8 @@ export function JobDiscoveryPage(props: Props) {
           <span>现在做什么</span>
           {!direction ? <><strong>先告诉 AI 你想去什么公司</strong><p>公司类型、岗位和城市越具体，生成的公司池越准确。</p><button onClick={props.onDirections}>设置求职方向</button></> :
           props.discoveringCompanies || queuedCompanies.length ? <><strong>官网正在逐家核对</strong><p>已生成 {directionCompanies.length || "一批"} 家候选公司。你可以离开此页，完成后结果会自动更新。</p><button disabled>后台检索中…</button></> :
-          !directionCompanies.length ? <><strong>生成第一批目标公司</strong><p>AI 会结合“{direction.name}”和当前简历挑选公司，并为每家公司建立官网检索任务。</p><button onClick={() => props.onDiscoverCompanies(direction.id)}>按当前方向找公司</button></> :
+          !directionCompanies.length && !direction.company_preferences.length ? <><strong>先填写目标公司偏好</strong><p>可以填公司类型或具体公司，例如“互联网中厂、AI 创业公司、小红书”。</p><button onClick={props.onDirections}>去填写公司偏好</button></> :
+          !directionCompanies.length ? <><strong>生成第一批目标公司</strong><p>系统会按“{direction.company_preferences.join("、")}”和当前简历挑选公司，并为每家公司建立官网检索任务。</p><button onClick={() => props.onDiscoverCompanies(direction.id)}>按公司偏好找公司</button></> :
           firstLoginCompany ? <><strong>先完成需要登录的官网</strong><p>{loginCompanies.length} 个入口需要你亲自登录。系统不会读取或保存账号密码。</p><a className="button-link" href={firstLoginCompany.career_url!} target="_blank" rel="noreferrer">打开 {firstLoginCompany.name} 招聘官网 ↗</a></> :
           !verifiedCompanies.length && failedCompanies.length ? <><strong>这一轮没有确认到可信入口</strong><p>可以重新检索；系统会继续排除招聘平台聚合页，只保留公司自己的招聘站点。</p><button onClick={() => props.onDiscoverCompanies(direction.id)}>重新核对招聘官网</button></> :
           !companyJobCount ? <><strong>入口已找到，等待岗位入库</strong><p>{verifiedCompanies.length} 个招聘入口可用。公开页面会继续自动采集，也可以主动再运行一轮。</p><button disabled={props.busy} onClick={() => props.onStartDaily(direction.id)}>{props.busy ? "正在安排…" : "继续检索岗位"}</button></> :
@@ -130,7 +132,7 @@ export function JobDiscoveryPage(props: Props) {
       <section className="company-discovery-board" id="company-entry-table">
         <header>
           <div><span className="eyebrow">第一步 · 锁定公司入口</span><h2>目标公司招聘官网</h2><p>AI 按当前方向生成公司池；招聘入口通过公开搜索结果确认后才写入。需要登录的入口可以直接在这里逐一打开。</p></div>
-          <button disabled={!direction || props.discoveringCompanies} onClick={() => direction && props.onDiscoverCompanies(direction.id)}>{props.discoveringCompanies ? "正在生成公司池并核对官网…" : directionCompanies.length ? "重新按方向检索公司" : "AI 按方向检索公司"}</button>
+          <button disabled={!direction || props.discoveringCompanies} onClick={() => direction && (hasCompanyPreference ? props.onDiscoverCompanies(direction.id) : props.onDirections())}>{props.discoveringCompanies ? "正在生成公司池并核对官网…" : !hasCompanyPreference ? "先填写公司偏好" : directionCompanies.length ? "重新按偏好检索公司" : "AI 按公司偏好检索"}</button>
         </header>
         {directionCompanies.length > 0 ? <div className="company-table-wrap"><table className="company-entry-table">
           <thead><tr><th>公司</th><th>目标相关性</th><th>招聘入口</th><th>访问方式</th><th>已找到岗位</th></tr></thead>
@@ -141,7 +143,7 @@ export function JobDiscoveryPage(props: Props) {
             <td><span className={`access-badge ${company.career_access}`}>{accessLabel(company.career_access)}</span></td>
             <td><strong>{recommendations.length}</strong><small> / 最多展示 5 个</small></td>
           </tr>)}</tbody>
-        </table></div> : <div className="company-discovery-empty"><strong>还没有按这个方向生成公司池</strong><p>例如在方向里写“互联网大厂”或“互联网中厂”，AI 会结合岗位、城市、行业和简历能力挑选公司，再核对招聘官网。</p></div>}
+        </table></div> : <div className="company-discovery-empty"><strong>还没有按这个方向生成公司池</strong>{direction?.company_preferences.length ? <p>准备按“{direction.company_preferences.join("、")}”结合岗位、城市和简历能力挑选公司，再核对招聘官网。</p> : <p>先填写目标公司偏好：既可以是“互联网大厂、AI 创业公司”，也可以直接填写“小红书、字节跳动”。</p>}<button className="secondary-button" onClick={props.onDirections}>{direction?.company_preferences.length ? "检查公司偏好" : "去填写公司偏好"}</button></div>}
       </section>
 
       {companyJobGroups.some(group => group.recommendations.length) && <section className="company-job-results" id="company-job-results">

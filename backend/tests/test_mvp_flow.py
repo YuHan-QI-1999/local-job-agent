@@ -185,6 +185,7 @@ def test_company_discovery_builds_direction_scoped_company_table_and_five_job_st
     target = upsert_target(JobSearchTargetUpsert(
         name="互联网中厂后端",
         preference_text="想去上海或杭州的互联网中厂，做 Java 后端开发",
+        company_preferences=["互联网中厂", "小红书"],
         roles=["Java 后端开发"], cities=["上海", "杭州"], industries=["互联网"],
         company_sizes=["1000-9999人"], locked_keywords=["Java", "Spring Boot"],
     ))
@@ -196,6 +197,8 @@ def test_company_discovery_builds_direction_scoped_company_table_and_five_job_st
 
     assert len(result.companies) == 6
     assert all(company.target_id == target.id for company in result.companies)
+    assert target.company_preferences == ["互联网中厂", "小红书"]
+    assert result.companies[0].name == "小红书"
     assert result.companies[0].fit_reason
     assert list_companies(target.id)[0].fit_score >= list_companies(target.id)[-1].fit_score
     plan = get_plan(result.plan_id)
@@ -417,10 +420,13 @@ def test_search_term_preview_respects_user_expansion_mode() -> None:
     ), target.id)
     explore = preview_search_terms(target.id)
 
-    assert strict.queries == ["Java 后端 Spring Boot 杭州 招聘"]
-    assert all("服务端开发" not in query and "微服务" not in query for query in strict.queries)
-    assert any("服务端开发" in query for query in explore.queries)
-    assert all("微服务" in query for query in explore.queries)
+    assert strict.platform_queries == ["Java 后端 Spring Boot"]
+    assert strict.queries == strict.platform_queries
+    assert strict.public_queries == ["Java 后端 Spring Boot 杭州 招聘"]
+    assert all("招聘" not in query for query in strict.platform_queries)
+    assert all("服务端开发" not in query and "微服务" not in query for query in strict.platform_queries)
+    assert any("服务端开发" in query for query in explore.platform_queries)
+    assert all("微服务" in query for query in explore.platform_queries)
 
 
 def test_evidence_job_resume_match_and_search_flow() -> None:
