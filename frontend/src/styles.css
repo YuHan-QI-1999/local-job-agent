@@ -760,6 +760,13 @@ button.source-card:hover { border-color: #8da5b0; background: #eef4f6; color: va
 .direction-constraints summary em { color: var(--blue); font-size: 9px; font-style: normal; font-weight: 800; letter-spacing: .12em; }
 .direction-constraints[open] summary { border-bottom: 1px solid var(--line); }
 .constraint-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 14px; padding: 18px 20px 4px; }
+.multi-choice-field { min-width: 0; margin: 0 0 13px; padding: 0; border: 0; }
+.multi-choice-field legend { margin-bottom: 7px; color: #53616b; font-size: 12px; font-weight: 650; }
+.multi-choice-field > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.multi-choice-field label { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; margin: 0; padding: 7px 9px; border: 1px solid #c7d1d6; background: #fff; color: var(--slate); font-size: 10px; cursor: pointer; }
+.multi-choice-field label.selected { border-color: var(--blue); box-shadow: inset 0 -2px var(--blue); background: var(--blue-pale); color: var(--blue-deep); }
+.multi-choice-field input { width: auto; min-height: 0; margin: 0; accent-color: var(--blue); }
+.multi-choice-field small { display: block; margin-top: 7px; color: #87949b; font-size: 9px; line-height: 1.45; }
 .direction-constraints > p { margin: 0; padding: 0 20px 18px; color: var(--slate); font-size: 10px; }
 .automation-block { border-left: 4px solid #6f8e7f; }
 .duty-switch { display: flex; align-items: center; gap: 8px; max-width: none; color: var(--ink); font-weight: 700; }

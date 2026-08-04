@@ -8,13 +8,16 @@ from pydantic import BaseModel, Field
 class JobSearchTargetUpsert(BaseModel):
     name: str = Field(min_length=1)
     preference_text: str | None = None
+    company_preferences: list[str] = []
     roles: list[str] = Field(min_length=1)
     cities: list[str] = []
     salary_min_k: int | None = Field(default=None, ge=0)
     salary_max_k: int | None = Field(default=None, ge=0)
     experience: str | None = None
+    experiences: list[str] = []
     education: str | None = None
     candidate_type: str | None = None
+    candidate_types: list[str] = []
     job_type: str | None = None
     industries: list[str] = []
     company_sizes: list[str] = []
@@ -41,6 +44,8 @@ class SearchTermPreviewResponse(BaseModel):
     accepted_aliases: list[str]
     keywords: list[str]
     exclude_keywords: list[str]
+    platform_queries: list[str]
+    public_queries: list[str]
     queries: list[str]
 
 
@@ -161,7 +166,9 @@ class SearchIntentResponse(BaseModel):
     cities: list[str] = []
     company_sizes: list[str] = []
     experience: str | None = None
+    experiences: list[str] = []
     candidate_type: str | None = None
+    candidate_types: list[str] = []
     job_type: str | None = None
     industries: list[str] = []
     include_keywords: list[str] = []

@@ -130,9 +130,9 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
     const groups = this.scrapeFilterOptions();
     const requested = {
       city: query.cities || [],
-      experience: query.experience ? [query.experience] : [],
+      experience: query.experiences?.length ? query.experiences : (query.experience ? [query.experience] : []),
       education: query.education ? [query.education] : [],
-      candidate_type: query.candidate_type ? [query.candidate_type] : [],
+      candidate_type: query.candidate_types?.length ? query.candidate_types : (query.candidate_type ? [query.candidate_type] : []),
       job_type: query.job_type ? [query.job_type] : [],
       company_size: query.company_sizes || []
     };
@@ -141,7 +141,8 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
     for (const [key, values] of Object.entries(requested)) {
       if (!values.length) continue;
       const group = groups[key];
-      for (const value of values.slice(0, key === "company_size" ? 3 : 1)) {
+      const limit = ["company_size", "experience", "candidate_type"].includes(key) ? 4 : 1;
+      for (const value of values.slice(0, limit)) {
         const option = group?.options.find((item) => item.label === value || item.label.includes(value) || value.includes(item.label));
         if (option) {
           option.element.click();

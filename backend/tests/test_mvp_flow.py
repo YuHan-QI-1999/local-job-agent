@@ -2225,6 +2225,31 @@ def test_search_intent_extracts_editable_mainland_job_filters() -> None:
     assert any("外包" in item for item in result.exclude_keywords)
 
 
+def test_search_direction_supports_multiple_experience_and_candidate_type_filters() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    intent = analyze_search_intent(SearchIntentRequest(
+        text="想找 1-3年或3-5年的后端岗位，校招和实习都可以。"
+    ))
+    target = upsert_target(JobSearchTargetUpsert(
+        name="多选方向", roles=["后端开发"],
+        experiences=["1-3年", "3-5年"], candidate_types=["校招", "实习"],
+    ))
+    plan = create_plan(SearchPlanCreateRequest(
+        target_id=target.id, include_public_search=False,
+        platform_modes=["condition_form"], platform_connectors=["boss_browser"],
+    ))
+
+    assert intent.experiences == ["1-3年", "3-5年"]
+    assert intent.candidate_types == ["校招", "实习"]
+    assert target.experiences == ["1-3年", "3-5年"]
+    assert target.candidate_types == ["校招", "实习"]
+    assert plan.steps[0].query["experiences"] == ["1-3年", "3-5年"]
+    assert plan.steps[0].query["candidate_types"] == ["校招", "实习"]
+
+
 def test_recommendations_drop_invalid_and_unrelated_jobs_and_assign_priority() -> None:
     if TEST_DATA_DIR.exists():
         shutil.rmtree(TEST_DATA_DIR)

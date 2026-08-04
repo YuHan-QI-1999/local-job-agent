@@ -66,9 +66,13 @@ def upsert_target(payload: JobSearchTargetUpsert, target_id: str | None = None) 
     target_id = target_id or f"target_{uuid.uuid4().hex[:16]}"
     existing = repo.fetch_one("SELECT created_at FROM job_search_targets WHERE id = ?", (target_id,))
     created_at = existing["created_at"] if existing else now
+    experiences = _dedupe(payload.experiences or ([payload.experience] if payload.experience else []))
+    candidate_types = _dedupe(payload.candidate_types or ([payload.candidate_type] if payload.candidate_type else []))
     values = (
-        target_id, payload.name, payload.preference_text, _dump(payload.roles), _dump(payload.cities), payload.salary_min_k,
-        payload.salary_max_k, payload.experience, payload.education, payload.candidate_type, payload.job_type,
+        target_id, payload.name, payload.preference_text, _dump(payload.company_preferences),
+        _dump(payload.roles), _dump(payload.cities), payload.salary_min_k,
+        payload.salary_max_k, experiences[0] if experiences else None, _dump(experiences), payload.education,
+        candidate_types[0] if candidate_types else None, _dump(candidate_types), payload.job_type,
         _dump(payload.industries), _dump(payload.company_sizes), _dump(payload.work_modes),
         _dump(payload.include_keywords), _dump(payload.exclude_keywords), _dump(payload.role_aliases),
         _dump(payload.locked_keywords), _dump(payload.suggested_keywords), payload.search_mode,
@@ -77,15 +81,17 @@ def upsert_target(payload: JobSearchTargetUpsert, target_id: str | None = None) 
     repo.execute(
         """
         INSERT INTO job_search_targets
-        (id, name, preference_text, roles_json, cities_json, salary_min_k, salary_max_k, experience, education,
-         candidate_type, job_type, industries_json, company_sizes_json, work_modes_json,
+        (id, name, preference_text, company_preferences_json, roles_json, cities_json, salary_min_k, salary_max_k, experience, experiences_json, education,
+         candidate_type, candidate_types_json, job_type, industries_json, company_sizes_json, work_modes_json,
          include_keywords_json, exclude_keywords_json, role_aliases_json, locked_keywords_json,
          suggested_keywords_json, search_mode, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, preference_text=excluded.preference_text, roles_json=excluded.roles_json,
+          company_preferences_json=excluded.company_preferences_json,
           cities_json=excluded.cities_json, salary_min_k=excluded.salary_min_k,
-          salary_max_k=excluded.salary_max_k, experience=excluded.experience,
-          education=excluded.education, candidate_type=excluded.candidate_type, job_type=excluded.job_type,
+          salary_max_k=excluded.salary_max_k, experience=excluded.experience, experiences_json=excluded.experiences_json,
+          education=excluded.education, candidate_type=excluded.candidate_type,
+          candidate_types_json=excluded.candidate_types_json, job_type=excluded.job_type,
           industries_json=excluded.industries_json, company_sizes_json=excluded.company_sizes_json,
           work_modes_json=excluded.work_modes_json, include_keywords_json=excluded.include_keywords_json,
           exclude_keywords_json=excluded.exclude_keywords_json, role_aliases_json=excluded.role_aliases_json,
@@ -114,14 +120,20 @@ def preview_search_terms(target_id: str) -> SearchTermPreviewResponse:
     roles = _search_roles(target)
     keywords = _search_keywords(target)
     cities = target.cities or [""]
-    queries = [
+    platform_queries = [
+        " ".join(part for part in [role, *keywords] if part).strip()
+        for role in roles
+    ]
+    public_queries = [
         " ".join(part for part in [role, *keywords, city, "招聘"] if part).strip()
         for role in roles for city in cities
     ]
     return SearchTermPreviewResponse(
         target_id=target.id, search_mode=target.search_mode, core_roles=target.roles,
         accepted_aliases=target.role_aliases, keywords=keywords,
-        exclude_keywords=target.exclude_keywords, queries=_dedupe(queries),
+        exclude_keywords=target.exclude_keywords,
+        platform_queries=_dedupe(platform_queries), public_queries=_dedupe(public_queries),
+        queries=_dedupe(platform_queries),
     )
 
 
@@ -249,8 +261,8 @@ def create_plan(payload: SearchPlanCreateRequest) -> SearchPlanResponse:
                 "target_id": target.id, "mode": mode, "roles": target.roles, "cities": target.cities,
                 "role_aliases": target.role_aliases, "keywords": _search_keywords(target),
                 "exclude_keywords": target.exclude_keywords, "search_mode": target.search_mode,
-                "experience": target.experience, "education": target.education,
-                "candidate_type": target.candidate_type, "job_type": target.job_type,
+                "experience": target.experience, "experiences": target.experiences, "education": target.education,
+                "candidate_type": target.candidate_type, "candidate_types": target.candidate_types, "job_type": target.job_type,
                 "company_sizes": target.company_sizes, "industries": target.industries,
                 "source_url": payload.platform_search_urls.get(capability.connector_id),
             }
@@ -622,9 +634,10 @@ def _public_query(target, payload, *, role=None, city=None, company=None, purpos
     return {
         "keyword": " ".join(part for part in keyword_parts if part), "role": resolved_role, "city": city,
         "company": company.name if company else None, "candidate_type": target.candidate_type,
+        "candidate_types": target.candidate_types,
         "job_type": target.job_type,
         "salary": _salary_text(target.salary_min_k, target.salary_max_k),
-        "experience": target.experience, "education": target.education,
+        "experience": target.experience, "experiences": target.experiences, "education": target.education,
         "industries": target.industries, "company_sizes": target.company_sizes,
         "work_modes": target.work_modes, "sites": payload.public_sites,
         "exclude_keywords": target.exclude_keywords, "search_base_url": payload.search_base_url,
@@ -650,10 +663,19 @@ def _step_from_row(row) -> SearchPlanStepResponse:
 
 
 def _target_from_row(row) -> JobSearchTargetResponse:
+    experiences = json.loads(row["experiences_json"]) if row["experiences_json"] else []
+    candidate_types = json.loads(row["candidate_types_json"]) if row["candidate_types_json"] else []
+    if not experiences and row["experience"]:
+        experiences = [row["experience"]]
+    if not candidate_types and row["candidate_type"]:
+        candidate_types = [row["candidate_type"]]
     return JobSearchTargetResponse(
-        id=row["id"], name=row["name"], preference_text=row["preference_text"], roles=json.loads(row["roles_json"]), cities=json.loads(row["cities_json"]),
-        salary_min_k=row["salary_min_k"], salary_max_k=row["salary_max_k"], experience=row["experience"],
-        education=row["education"], candidate_type=row["candidate_type"], job_type=row["job_type"],
+        id=row["id"], name=row["name"], preference_text=row["preference_text"],
+        company_preferences=json.loads(row["company_preferences_json"]),
+        roles=json.loads(row["roles_json"]), cities=json.loads(row["cities_json"]),
+        salary_min_k=row["salary_min_k"], salary_max_k=row["salary_max_k"], experience=experiences[0] if experiences else None,
+        experiences=experiences, education=row["education"], candidate_type=candidate_types[0] if candidate_types else None,
+        candidate_types=candidate_types, job_type=row["job_type"],
         industries=json.loads(row["industries_json"]), company_sizes=json.loads(row["company_sizes_json"]),
         work_modes=json.loads(row["work_modes_json"]), include_keywords=json.loads(row["include_keywords_json"]),
         exclude_keywords=json.loads(row["exclude_keywords_json"]),

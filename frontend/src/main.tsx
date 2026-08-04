@@ -429,8 +429,8 @@ type BrowserAssistRecord = {
 
 type JobSearchTarget = {
   id: string; name: string; preference_text?: string | null; roles: string[]; cities: string[]; salary_min_k?: number | null;
-  salary_max_k?: number | null; experience?: string | null; education?: string | null;
-  candidate_type?: string | null; job_type?: string | null; include_keywords: string[];
+  salary_max_k?: number | null; experience?: string | null; experiences: string[]; education?: string | null;
+  candidate_type?: string | null; candidate_types: string[]; job_type?: string | null; include_keywords: string[];
   industries: string[]; company_sizes: string[]; work_modes: string[];
   exclude_keywords: string[]; role_aliases: string[]; locked_keywords: string[];
   suggested_keywords: string[]; search_mode: "strict" | "balanced" | "explore"; enabled: boolean;
@@ -438,7 +438,7 @@ type JobSearchTarget = {
 
 type SearchIntent = {
   summary: string; roles: string[]; cities: string[]; company_sizes: string[];
-  experience?: string | null; candidate_type?: string | null; job_type?: string | null;
+  experience?: string | null; experiences: string[]; candidate_type?: string | null; candidate_types: string[]; job_type?: string | null;
   industries: string[]; include_keywords: string[]; exclude_keywords: string[];
   ai_enhanced: boolean; analysis_reason?: string | null;
 };
@@ -1366,9 +1366,9 @@ function App() {
     setTargetSuggested(target.suggested_keywords.join(", ")); setTargetSearchMode(target.search_mode);
     setTargetSalaryMin(target.salary_min_k == null ? "" : String(target.salary_min_k));
     setTargetSalaryMax(target.salary_max_k == null ? "" : String(target.salary_max_k));
-    setTargetExperience(target.experience || ""); setTargetEducation(target.education || "");
+    setTargetExperience((target.experiences?.length ? target.experiences : target.experience ? [target.experience] : []).join(", ")); setTargetEducation(target.education || "");
     setTargetIndustries(target.industries.join(", ")); setTargetCompanySizes(target.company_sizes.join(", "));
-    setTargetWorkModes(target.work_modes.join(", ")); setTargetCandidateType(target.candidate_type || "社招");
+    setTargetWorkModes(target.work_modes.join(", ")); setTargetCandidateType((target.candidate_types?.length ? target.candidate_types : target.candidate_type ? [target.candidate_type] : ["社招"]).join(", "));
     setTargetJobType(target.job_type || "全职");
   }
 
@@ -1383,8 +1383,8 @@ function App() {
         name: targetName, preference_text: targetPreferenceText || null, roles: splitValues(targetRoles), cities: splitValues(targetCities),
         salary_min_k: targetSalaryMin ? Number(targetSalaryMin) : null,
         salary_max_k: targetSalaryMax ? Number(targetSalaryMax) : null,
-        experience: targetExperience || null, education: targetEducation || null,
-        candidate_type: targetCandidateType || null, job_type: targetJobType || null,
+        experience: splitValues(targetExperience)[0] || null, experiences: splitValues(targetExperience), education: targetEducation || null,
+        candidate_type: splitValues(targetCandidateType)[0] || null, candidate_types: splitValues(targetCandidateType), job_type: targetJobType || null,
         include_keywords: splitValues(targetInclude), exclude_keywords: splitValues(targetExclude),
         role_aliases: splitValues(targetRoleAliases), locked_keywords: splitValues(targetLocked),
         suggested_keywords: splitValues(targetSuggested), search_mode: targetSearchMode,
@@ -1431,8 +1431,8 @@ function App() {
       if (result.roles.length) setTargetRoles(previous => previous.trim() ? previous : result.roles.join(", "));
       if (result.cities.length) setTargetCities(result.cities.join(", "));
       if (result.company_sizes.length) setTargetCompanySizes(result.company_sizes.join(", "));
-      if (result.experience) setTargetExperience(result.experience);
-      if (result.candidate_type) setTargetCandidateType(result.candidate_type);
+      if (result.experiences?.length || result.experience) setTargetExperience((result.experiences?.length ? result.experiences : [result.experience!]).join(", "));
+      if (result.candidate_types?.length || result.candidate_type) setTargetCandidateType((result.candidate_types?.length ? result.candidate_types : [result.candidate_type!]).join(", "));
       if (result.job_type) setTargetJobType(result.job_type);
       if (result.industries.length) setTargetIndustries(previous => merge(previous, result.industries));
       if (result.include_keywords.length) setTargetInclude(previous => merge(previous, result.include_keywords));

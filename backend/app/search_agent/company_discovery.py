@@ -75,13 +75,14 @@ def _request_ai_candidates(target, resume, max_companies: int, settings: dict, a
         }, ensure_ascii=False)
     target_context = json.dumps({
         "preference_text": target.preference_text,
+        "company_preferences": target.company_preferences,
         "roles": target.roles,
         "cities": target.cities,
         "industries": target.industries,
         "company_sizes": target.company_sizes,
         "keywords": [*target.locked_keywords, *target.include_keywords],
         "excluded": target.exclude_keywords,
-        "candidate_type": target.candidate_type,
+        "candidate_types": target.candidate_types,
     }, ensure_ascii=False)
     prompt = (
         f"为下面的求职目标推荐最多 {max_companies} 家真实存在、值得检索招聘官网的公司。"
@@ -106,7 +107,8 @@ def _request_ai_candidates(target, resume, max_companies: int, settings: dict, a
 
 def _local_candidates(target, max_companies: int) -> list[dict]:
     text = " ".join([
-        target.preference_text or "", target.name, *target.industries, *target.company_sizes,
+        target.preference_text or "", target.name, *target.company_preferences,
+        *target.industries, *target.company_sizes,
     ])
     pools: list[tuple[str, list[str]]] = []
     if any(token in text for token in ("大厂", "头部", "大型互联网", "10000人以上")):
@@ -121,6 +123,16 @@ def _local_candidates(target, max_companies: int) -> list[dict]:
     if not pools:
         pools.append(("综合科技公司", COMPANY_POOLS["互联网大厂"][:8]))
     result: list[dict] = []
+    known_names = _dedupe(name for names in COMPANY_POOLS.values() for name in names)
+    explicit_text = " ".join(target.company_preferences)
+    for name in known_names:
+        if name in explicit_text:
+            result.append({
+                "name": name,
+                "aliases": [],
+                "fit_reason": f"你在目标公司偏好中明确填写了{name}，优先核对其招聘官网和相关岗位。",
+                "fit_score": 96,
+            })
     for pool_index, (label, names) in enumerate(pools):
         for index, name in enumerate(names):
             result.append({
@@ -129,7 +141,12 @@ def _local_candidates(target, max_companies: int) -> list[dict]:
                 "fit_reason": f"属于{label}候选池，可进一步核对是否有“{'、'.join(target.roles[:2])}”相关岗位。",
                 "fit_score": max(55, 82 - pool_index * 4 - index * 0.8),
             })
-    return result[:max_companies]
+    deduped: dict[str, dict] = {}
+    for item in result:
+        key = _company_key(item["name"])
+        if key not in deduped or item["fit_score"] > deduped[key]["fit_score"]:
+            deduped[key] = item
+    return sorted(deduped.values(), key=lambda item: item["fit_score"], reverse=True)[:max_companies]
 
 
 def _company_key(value: str) -> str:

@@ -65,6 +65,10 @@ def build_search_text(query: SearchQuery) -> str:
         value = str(filters.get(key) or "").strip()
         if value:
             parts.append(value)
+    for key in ("candidate_types", "experiences"):
+        for value in filters.get(key, []) or []:
+            if str(value).strip():
+                parts.append(str(value).strip())
     if not any(term.lower() in " ".join(parts).lower() for term in DEFAULT_JOB_TERMS):
         parts.extend(["招聘", "岗位"])
     for site in filters.get("sites", []) or []:

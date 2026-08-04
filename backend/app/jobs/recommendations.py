@@ -109,15 +109,22 @@ def _score_job(job, target, feedback: dict, related_ids: list[str], resume_skill
                 score += 1
                 reasons.append(f"学历要求“{job.education}”符合设置")
 
-    wanted_experience = _experience_range(target.experience)
+    wanted_experience_ranges = [item for value in target.experiences for item in [_experience_range(value)] if item]
+    if not wanted_experience_ranges and target.experience:
+        legacy_range = _experience_range(target.experience)
+        wanted_experience_ranges = [legacy_range] if legacy_range else []
     required_experience = _experience_range(job.experience)
-    if wanted_experience and required_experience:
-        if wanted_experience[1] < required_experience[0] or wanted_experience[0] > required_experience[1]:
+    if wanted_experience_ranges and required_experience:
+        matches_experience = any(
+            wanted[1] >= required_experience[0] and wanted[0] <= required_experience[1]
+            for wanted in wanted_experience_ranges
+        )
+        if not matches_experience:
             score -= 4
-            conflicts.append(f"经验要求“{job.experience}”与设置的“{target.experience}”不重合")
+            conflicts.append(f"经验要求“{job.experience}”与设置的“{'、'.join(target.experiences)}”不重合")
         else:
             score += 1
-            reasons.append(f"经验要求“{job.experience}”符合设置")
+            reasons.append(f"经验要求“{job.experience}”符合其中一个经验选项")
 
     company_key = _normalize(job.company_name_raw or "")
     if company_key and company_key in feedback["blocked_companies"]:
