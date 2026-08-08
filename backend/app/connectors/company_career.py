@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import urllib.parse
 import urllib.error
 import urllib.request
 import time
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from html import unescape
@@ -27,13 +30,26 @@ DEFAULT_JOB_KEYWORDS = [
     "social",
     "intern",
     "hire",
+    "join us",
     "招聘",
     "职位",
     "岗位",
     "校招",
     "社招",
     "实习",
+    "加入我们",
+    "人才招聘",
 ]
+
+JOB_CONTENT_SIGNALS = (
+    "岗位职责", "工作职责", "职位描述", "工作内容", "任职要求", "岗位要求", "任职资格",
+    "responsibilities", "responsibility", "qualifications", "requirements", "job description",
+    "what you'll do", "what you will do", "who you are",
+)
+
+GENERIC_LINK_TITLES = {
+    "查看详情", "了解更多", "立即申请", "申请职位", "详情", "more", "learn more", "apply", "apply now",
+}
 
 
 class CompanyCareerConnector(SourceConnector):
@@ -61,23 +77,58 @@ class CompanyCareerConnector(SourceConnector):
             crawled: set[str] = set()
             while queue and len(crawled) < max_pages:
                 page_url, depth = queue.pop(0)
-                if page_url in crawled or not same_origin(start_url, page_url):
+                if page_url in crawled or not allowed_company_url(start_url, page_url):
                     continue
                 try:
                     html = self.fetch_html(page_url)
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
-                    html = self.fetch_rendered_html(page_url)
+                    html, dynamic_records = self.fetch_rendered_page(page_url)
                     if not html:
                         raise
-                if _looks_like_dynamic_app(html):
-                    static_links = extract_links(page_url, html)
-                    if not any(looks_like_job_link(link.url, link.title, keywords) for link in static_links):
-                        html = self.fetch_rendered_html(page_url) or html
+                else:
+                    dynamic_records = []
+                static_candidates = [*extract_structured_job_links(page_url, html), *extract_links(page_url, html)]
+                # Framework roots are not reliable indicators: several large
+                # career sites use custom mount ids or server-side shells. Render
+                # listing pages when the public response has no detail candidate.
+                # If a landing page already exposes career navigation, crawl that
+                # first instead of paying the browser cost on the landing page.
+                has_job_candidate = any(
+                    looks_like_job_link(link.url, link.title, keywords) for link in static_candidates
+                )
+                has_career_navigation = any(
+                    allowed_company_url(start_url, link.url)
+                    and looks_like_career_navigation(link.url, link.title)
+                    for link in static_candidates
+                )
+                if not has_job_candidate and (
+                    _looks_like_dynamic_app(html)
+                    or _looks_like_listing_url(page_url)
+                    or not has_career_navigation
+                ):
+                    rendered_html, dynamic_records = self.fetch_rendered_page(page_url)
+                    html = rendered_html or html
                 crawled.add(page_url)
-                for link in extract_links(page_url, html):
+                for record in dynamic_records:
+                    if len(results) >= max_results:
+                        return results
+                    if not dynamic_record_matches(record, keywords):
+                        continue
+                    record_url = dynamic_record_url(page_url, record["job_id"])
+                    if record_url in seen:
+                        continue
+                    seen.add(record_url)
+                    results.append(SearchResult(
+                        title=record["text"], url=record_url, source_type=self.source_type,
+                        snippet=record["text"],
+                        metadata={"start_url": start_url, "discovered_on": page_url, "depth": depth,
+                                  "official_job_id": record["job_id"], "dynamic_json": True},
+                    ))
+                candidates = [*extract_structured_job_links(page_url, html), *extract_links(page_url, html)]
+                for link in candidates:
                     if link.url in seen:
                         continue
-                    if not same_origin(start_url, link.url):
+                    if not allowed_company_url(start_url, link.url):
                         continue
                     is_job = looks_like_job_link(link.url, link.title, keywords)
                     if not is_job:
@@ -104,18 +155,18 @@ class CompanyCareerConnector(SourceConnector):
         api_result = self.fetch_official_api(ref.url)
         if api_result is not None:
             return api_result
+        inline_text = normalize_space(ref.title)
+        if has_verifiable_job_content(inline_text):
+            inline_result = RawFetchResult(
+                title=_job_title_from_card(inline_text), text=inline_text,
+                source_url=ref.url, source_type=self.source_type, item_type="job_post",
+                metadata={"connector": self.name, "official_job": True, "inline_listing": True},
+                raw_content=inline_text, raw_content_type="text/plain",
+            )
+            validate_job_detail(inline_result, ref)
+            return inline_result
         result = await UrlConnector().fetch(ref)
-        if len(result.text.strip()) < 240:
-            rendered = self.fetch_rendered_html(ref.url)
-            rendered_text = normalize_space(unescape(strip_tags(rendered))) if rendered else ""
-            if len(rendered_text) > len(result.text):
-                return RawFetchResult(
-                    title=ref.title or guess_title(rendered), text=rendered_text,
-                    source_url=ref.url, source_type=self.source_type, item_type="job_post",
-                    metadata={"connector": self.name, "rendered_browser": True},
-                    raw_content=rendered, raw_content_type="text/html",
-                )
-        return RawFetchResult(
+        generic_result = RawFetchResult(
             title=result.title,
             text=result.text,
             source_url=result.source_url,
@@ -125,6 +176,22 @@ class CompanyCareerConnector(SourceConnector):
             raw_content=result.raw_content,
             raw_content_type=result.raw_content_type,
         )
+        try:
+            validate_job_detail(generic_result, ref)
+            return generic_result
+        except ValueError:
+            pass
+
+        rendered = self.fetch_rendered_html(ref.url)
+        rendered_text = normalize_space(unescape(strip_tags(rendered))) if rendered else ""
+        rendered_result = RawFetchResult(
+            title=ref.title or guess_title(rendered) or result.title, text=rendered_text,
+            source_url=ref.url, source_type=self.source_type, item_type="job_post",
+            metadata={"connector": self.name, "rendered_browser": True},
+            raw_content=rendered, raw_content_type="text/html",
+        )
+        validate_job_detail(rendered_result, ref)
+        return rendered_result
 
     def search_official_api(self, start_url: str, query: SearchQuery, max_results: int) -> list[SearchResult] | None:
         host = (urllib.parse.urlparse(start_url).hostname or "").lower()
@@ -287,6 +354,27 @@ class CompanyCareerConnector(SourceConnector):
 
     def fetch_rendered_html(self, url: str) -> str:
         """Render a public JS career page when its initial HTML has no job links."""
+        return self.fetch_rendered_page(url)[0]
+
+    def fetch_rendered_page(self, url: str) -> tuple[str, list[dict]]:
+        """Render a page and capture job records returned by its public JSON APIs."""
+        validate_public_http_url(url)
+        with tempfile.TemporaryDirectory(prefix="local-job-agent-career-") as output_dir:
+            output_path = Path(output_dir) / "result.json"
+            try:
+                completed = subprocess.run(
+                    [sys.executable, "-m", "app.connectors.career_browser_worker", url, str(output_path)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=65, check=False,
+                )
+                if completed.returncode == 0 and output_path.exists():
+                    payload = json.loads(output_path.read_text(encoding="utf-8"))
+                    return str(payload.get("html") or ""), list(payload.get("records") or [])
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                pass
+        return self._fetch_rendered_html_chrome(url), []
+
+    def _fetch_rendered_html_chrome(self, url: str) -> str:
+        """Dependency-free DOM fallback when Playwright is unavailable."""
         chrome_candidates = (
             Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
             Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
@@ -296,16 +384,32 @@ class CompanyCareerConnector(SourceConnector):
         if chrome is None:
             return ""
         with tempfile.TemporaryDirectory(prefix="local-job-agent-chrome-") as profile:
-            try:
-                completed = subprocess.run(
-                    [str(chrome), "--headless=new", "--disable-gpu", "--no-sandbox",
-                     "--disable-dev-shm-usage", f"--user-data-dir={profile}",
-                     "--virtual-time-budget=10000", "--dump-dom", url],
-                    check=False, capture_output=True, text=True, timeout=35,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                return ""
-        return completed.stdout if completed.returncode == 0 else ""
+            # Do not use PIPE here. Chrome may leave helper processes holding
+            # inherited pipe descriptors, which makes subprocess.run hang even
+            # after the browser timeout. A temporary file keeps cleanup bounded.
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
+                process = None
+                try:
+                    process = subprocess.Popen(
+                        [str(chrome), "--headless=new", "--disable-gpu", "--no-sandbox",
+                         "--disable-dev-shm-usage", f"--user-data-dir={profile}",
+                         "--disable-background-networking", "--disable-component-update",
+                         "--run-all-compositor-stages-before-draw",
+                         "--virtual-time-budget=15000", "--dump-dom", url],
+                        stdout=output, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
+                    )
+                    return_code = process.wait(timeout=65)
+                except subprocess.TimeoutExpired:
+                    if process is not None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+                    return ""
+                except OSError:
+                    return ""
+                if return_code != 0:
+                    return ""
+                output.seek(0)
+                return output.read()
 
 
 class LinkCandidate:
@@ -316,17 +420,151 @@ class LinkCandidate:
 
 def extract_links(base_url: str, html: str) -> list[LinkCandidate]:
     links: list[LinkCandidate] = []
-    for match in re.finditer(r"(?is)<a\b[^>]*href=[\"']?([^\"'\s>]+)[\"']?[^>]*>(.*?)</a>", html):
-        href = unescape(match.group(1)).strip()
+    seen: set[str] = set()
+
+    def append_candidate(href: str, body: str) -> None:
+        href = unescape(href).strip().replace("\\/", "/")
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
-            continue
+            return
         url = urllib.parse.urljoin(base_url, href)
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in {"http", "https"}:
-            continue
-        title = normalize_space(unescape(strip_tags(match.group(2)))) or guess_title(html) or url
-        links.append(LinkCandidate(url=remove_fragment(url), title=title))
+            return
+        title = normalize_space(unescape(strip_tags(body))) or url
+        normalized_url = remove_fragment(url)
+        if normalized_url not in seen:
+            seen.add(normalized_url)
+            links.append(LinkCandidate(url=normalized_url, title=title[:5000]))
+
+    # Parse anchors separately. A single regex over divs and anchors loses all
+    # nested anchors because regular-expression matches do not overlap.
+    for match in re.finditer(r"(?is)<a\b(?P<attrs>[^>]*)>(?P<body>.*?)</a>", html):
+        target = re.search(r"(?is)href\s*=\s*(?:([\"'])(.*?)\1|([^\s>]+))", match.group("attrs"))
+        if target:
+            append_candidate(target.group(2) or target.group(3), match.group("body"))
+
+    # Modern career sites also put targets on buttons/cards via data-* attrs.
+    element_pattern = re.compile(r"(?is)<(?P<tag>button|div|li|article)\b(?P<attrs>[^>]*)>(?P<body>.*?)</(?P=tag)>")
+    for match in element_pattern.finditer(html):
+        target = re.search(
+            r"(?is)(?:data-href|data-url|data-link|to)\s*=\s*(?:([\"'])(.*?)\1|([^\s>]+))",
+            match.group("attrs"),
+        )
+        if target:
+            append_candidate(target.group(2) or target.group(3), match.group("body"))
     return links
+
+
+def extract_structured_job_links(base_url: str, html: str) -> list[LinkCandidate]:
+    """Extract schema.org JobPosting records embedded by framework-agnostic sites."""
+    results: list[LinkCandidate] = []
+    seen: set[str] = set()
+    for match in re.finditer(
+        r"(?is)<script\b[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>", html
+    ):
+        try:
+            payload = json.loads(unescape(match.group(1)).strip())
+        except (json.JSONDecodeError, TypeError):
+            continue
+        for item in _walk_json(payload):
+            item_type = item.get("@type")
+            types = item_type if isinstance(item_type, list) else [item_type]
+            if not any(str(value).lower() == "jobposting" for value in types):
+                continue
+            title = str(item.get("title") or item.get("name") or "").strip()
+            target = str(item.get("url") or item.get("sameAs") or base_url).strip()
+            url = remove_fragment(urllib.parse.urljoin(base_url, target))
+            if title and url not in seen:
+                seen.add(url)
+                results.append(LinkCandidate(url=url, title=title[:240]))
+    return results
+
+
+def _walk_json(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_json(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_json(child)
+
+
+_DYNAMIC_TITLE_KEYS = ("title", "name", "jobTitle", "jobName", "positionTitle", "positionName", "postName")
+_DYNAMIC_ID_KEYS = ("id", "jobId", "job_id", "positionId", "position_id", "postId", "post_id", "jobUnionId", "code")
+_DYNAMIC_DUTY_KEYS = (
+    "description", "jobDescription", "jobDesc", "jobDuty", "duty", "responsibility",
+    "responsibilities", "workContent", "content",
+)
+_DYNAMIC_REQUIREMENT_KEYS = (
+    "requirement", "requirements", "jobRequirement", "qualification", "qualifications",
+    "serviceCondition", "condition",
+)
+_DYNAMIC_LOCATION_KEYS = ("location", "city", "workPlace", "workplace", "workPlaceList", "workPlaceNameList")
+
+
+def extract_dynamic_job_records(payload, base_url: str) -> list[dict]:
+    """Recognize job-shaped objects in public SPA JSON without site-specific rules."""
+    records: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in _walk_json(payload):
+        title = _first_dynamic_text(item, _DYNAMIC_TITLE_KEYS)
+        job_id = _first_dynamic_text(item, _DYNAMIC_ID_KEYS)
+        duty = _first_dynamic_text(item, _DYNAMIC_DUTY_KEYS)
+        requirement = _first_dynamic_text(item, _DYNAMIC_REQUIREMENT_KEYS)
+        location = _first_dynamic_text(item, _DYNAMIC_LOCATION_KEYS)
+        if not title or not job_id or len(title) > 180:
+            continue
+        detail = normalize_space(f"{duty} {requirement}")
+        if len(detail) < 60:
+            continue
+        key = (job_id, title)
+        if key in seen:
+            continue
+        seen.add(key)
+        text = "\n".join(part for part in (
+            title, f"职位 ID：{job_id}", f"工作地点：{location}" if location else "",
+            "岗位职责：", duty, "任职要求：", requirement,
+        ) if part)
+        records.append({"job_id": job_id[:160], "title": title, "text": text[:20_000], "page_url": base_url})
+    return records
+
+
+def _first_dynamic_text(item: dict, names: tuple[str, ...]) -> str:
+    lowered = {str(key).lower(): value for key, value in item.items()}
+    for name in names:
+        value = lowered.get(name.lower())
+        text = _dynamic_value_text(value)
+        if text:
+            return text
+    return ""
+
+
+def _dynamic_value_text(value) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (str, int, float)):
+        return normalize_space(unescape(strip_tags(str(value))))
+    if isinstance(value, list):
+        parts = [_dynamic_value_text(child) for child in value[:20]]
+        return "、".join(dict.fromkeys(part for part in parts if part))
+    if isinstance(value, dict):
+        for key in ("name", "title", "label", "value"):
+            if key in value:
+                return _dynamic_value_text(value[key])
+    return ""
+
+
+def dynamic_record_url(page_url: str, job_id: str) -> str:
+    parsed = urllib.parse.urlparse(page_url)
+    fragment = f"official-job-{urllib.parse.quote(str(job_id), safe='')}"
+    return urllib.parse.urlunparse(parsed._replace(fragment=fragment))
+
+
+def dynamic_record_matches(record: dict, keywords: list[str]) -> bool:
+    haystack = normalize_space(f"{record.get('title', '')} {record.get('text', '')}").lower()
+    meaningful = [keyword.lower() for keyword in keywords if len(keyword.strip()) >= 2]
+    return not meaningful or any(keyword in haystack for keyword in meaningful)
 
 
 def remove_fragment(url: str) -> str:
@@ -340,6 +578,35 @@ def same_origin(left: str, right: str) -> bool:
     return left_parsed.scheme in {"http", "https"} and left_parsed.netloc == right_parsed.netloc
 
 
+def allowed_company_url(start_url: str, candidate_url: str) -> bool:
+    """Allow the entry host plus clearly named career subdomains of its company domain."""
+    start = urllib.parse.urlparse(start_url)
+    candidate = urllib.parse.urlparse(candidate_url)
+    start_host = (start.hostname or "").lower().strip(".")
+    candidate_host = (candidate.hostname or "").lower().strip(".")
+    if candidate.scheme not in {"http", "https"} or not start_host or not candidate_host:
+        return False
+    if start_host == candidate_host:
+        return True
+    if registrable_domain(start_host) != registrable_domain(candidate_host):
+        return False
+    changed_labels = set(candidate_host.split(".")) - set(start_host.split("."))
+    return any(
+        token in label
+        for label in changed_labels
+        for token in ("job", "career", "talent", "recruit", "hire", "hr", "zhaopin")
+    )
+
+
+def registrable_domain(host: str) -> str:
+    labels = host.lower().strip(".").split(".")
+    if len(labels) <= 2:
+        return ".".join(labels)
+    multi_part_suffixes = {"com.cn", "net.cn", "org.cn", "com.hk", "com.au", "co.uk", "co.jp", "co.kr"}
+    suffix = ".".join(labels[-2:])
+    return ".".join(labels[-3:] if suffix in multi_part_suffixes else labels[-2:])
+
+
 def normalize_keywords(values: list[str]) -> list[str]:
     keywords = [value.strip().lower() for value in values if value and value.strip()]
     return keywords or DEFAULT_JOB_KEYWORDS
@@ -348,18 +615,73 @@ def normalize_keywords(values: list[str]) -> list[str]:
 def looks_like_job_link(url: str, title: str, keywords: list[str]) -> bool:
     haystack = f"{url} {title}".lower()
     parsed_path = urllib.parse.urlparse(url).path.lower()
-    detail_path_signal = bool(re.search(r"/(jobs?|positions?|vacancies)/[^/]+", parsed_path))
+    parsed = urllib.parse.urlparse(url)
+    query_keys = {key.lower() for key in urllib.parse.parse_qs(parsed.query)}
+    path_parts = [part for part in parsed_path.split("/") if part]
+    detail_path_signal = bool(re.search(
+        r"/(?:jobs?|positions?|vacancies|openings?|jobdetail|job-detail|details?)/(?:detail/)?[^/?]+", parsed_path
+    )) and not parsed_path.endswith("/locationpicker")
+    opaque_detail_signal = bool(
+        len(path_parts) >= 2
+        and re.search(r"(?:\d{5,}|[0-9a-f]{8,})$", path_parts[-1], re.IGNORECASE)
+        and any(token in parsed_path for token in ("job", "position", "career", "recruit", "detail"))
+    )
+    id_query_signal = bool(query_keys & {"jobid", "job_id", "postid", "post_id", "positionid", "position_id", "jobunionid"})
     default_signal = any(keyword.lower() in haystack for keyword in ("position", "vacancy", "opening", "recruit", "hire", "招聘", "职位", "岗位", "校招", "社招", "实习"))
-    user_signal = any(keyword in haystack for keyword in keywords)
+    default_terms = {keyword.lower() for keyword in DEFAULT_JOB_KEYWORDS}
+    specific_keywords = [keyword for keyword in keywords if keyword not in default_terms]
+    user_signal = any(
+        keyword in haystack or _title_matches_keyword(title, keyword)
+        for keyword in specific_keywords
+    )
+    title_text = normalize_space(title).lower()
+    meaningful_title = bool(title_text and title_text not in GENERIC_LINK_TITLES and len(title_text) <= 120)
     # Career landing/navigation links often contain “招聘 / career” but are
     # not job records. Keep a link only when it looks like a detail URL, or its
     # label also matches the requested role/skill.
-    return detail_path_signal or (default_signal and user_signal)
+    detail_signal = detail_path_signal or opaque_detail_signal or id_query_signal
+    return (
+        (detail_signal and meaningful_title and (not specific_keywords or user_signal))
+        or (default_signal and user_signal and meaningful_title)
+    )
 
 
 def looks_like_career_navigation(url: str, title: str) -> bool:
     haystack = f"{url} {title}".lower()
     return any(keyword.lower() in haystack for keyword in DEFAULT_JOB_KEYWORDS)
+
+
+def validate_job_detail(result: RawFetchResult, ref: SourceRef) -> None:
+    """Reject navigation/error pages so they cannot become durable fake jobs."""
+    text = normalize_space(result.text)
+    lowered = text.lower()
+    title = normalize_space(result.title or ref.title or "")
+    error_signal = any(token in lowered[:500] for token in ("page not found", "页面不存在", "职位已下线", "job not found"))
+    if error_signal or not title or not has_verifiable_job_content(text):
+        raise ValueError("official page did not contain a verifiable job description")
+
+
+def has_verifiable_job_content(text: str) -> bool:
+    normalized = normalize_space(text)
+    lowered = normalized.lower()
+    if len(normalized) < 80:
+        return False
+    if any(signal in lowered for signal in JOB_CONTENT_SIGNALS):
+        return True
+    # Several official SPA cards omit section headings but include a stable
+    # position identifier followed by a substantial description.
+    return (
+        len(normalized) >= 140
+        and bool(re.search(r"(?:职位\s*ID|job\s*id)\s*[:：]", normalized, re.IGNORECASE))
+        and bool(re.search(r"(?:^|\s)1[、.)]", normalized))
+    )
+
+
+def _job_title_from_card(text: str) -> str:
+    for marker in (" 北京 ", " 上海 ", " 深圳 ", " 广州 ", " 杭州 ", " 成都 ", " 职位 ID", " Job ID"):
+        if marker in text:
+            return text.split(marker, 1)[0].strip()[:240]
+    return text[:240]
 
 
 def _official_job_fetch_result(
@@ -385,6 +707,14 @@ def _title_matches_keyword(title: str, keyword: str) -> bool:
     if not keyword_text:
         return True
     if keyword_text in title_text:
+        return True
+    if "后端" in keyword_text and any(token in title_text for token in (
+        "后端", "服务端", "java", "golang", "python", "node.js", "server",
+    )) and any(token in title_text for token in ("开发", "研发", "工程师", "架构", "developer", "engineer")):
+        return True
+    if "software" in keyword_text and any(token in title_text for token in (
+        "software", "engineer", "developer", "engineering",
+    )):
         return True
     shortened_terms = []
     for suffix in ("开发工程师", "工程师", "开发", "实习生", "专家", "经理"):
@@ -449,3 +779,14 @@ def _looks_like_dynamic_app(html: str) -> bool:
     lowered = html.lower()
     app_root = any(token in lowered for token in ('id="app"', "id='app'", 'id="root"', "id='root'"))
     return app_root and lowered.count("<script") >= 2
+
+
+def _looks_like_listing_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path.lower().rstrip("/")
+    query_keys = {key.lower() for key in urllib.parse.parse_qs(parsed.query)}
+    return (
+        bool(re.search(r"/(?:jobs?|positions?|vacancies|openings)(?:/list)?$", path))
+        or bool(re.search(r"/(?:job-list|search|search-results|social-recruitment)(?:\.html)?$", path))
+        or bool(query_keys & {"search", "query", "keyword", "keywords", "base_query"})
+    )

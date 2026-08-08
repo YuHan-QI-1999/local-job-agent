@@ -442,7 +442,13 @@ def run_import_task(
     all_items = latest_task.items
     completed_total = sum(1 for item in all_items if item.status == "completed")
     parsed_total = sum(1 for item in all_items if item.job_post_id)
-    status = "completed" if completed_total == len(all_items) and not errors else "partial_failed"
+    # An empty discovery is not a successful import. Keeping this explicit is
+    # important because company-source health is derived from the task status.
+    if not all_items:
+        status = "failed"
+        errors.append("no verifiable job detail pages were discovered")
+    else:
+        status = "completed" if completed_total == len(all_items) and not errors else "partial_failed"
     conn = get_connection()
     try:
         conn.execute(

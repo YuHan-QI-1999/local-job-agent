@@ -5,6 +5,7 @@ import asyncio
 import shutil
 import json
 import threading
+from unittest.mock import AsyncMock
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -16,7 +17,14 @@ from app.credibility.scoring import CredibilityInput, score_credibility
 from app.credibility.service import ensure_default_profile, update_default_source_type_weights
 from app.connectors import default_connector_registry
 from app.connectors.base import RawFetchResult, SearchQuery, SearchResult, SourceRef
-from app.connectors.company_career import CompanyCareerConnector
+from app.connectors.company_career import (
+    CompanyCareerConnector,
+    allowed_company_url,
+    dynamic_record_url,
+    extract_dynamic_job_records,
+    extract_links,
+    extract_structured_job_links,
+)
 from app.connectors.documents import document_connector_status, extract_document_text, fetch_extracted_document
 from app.connectors.url import html_to_text
 from app.api.routes.connectors import list_connectors as list_connector_api
@@ -1382,7 +1390,10 @@ def test_company_career_task_discovers_same_origin_jobs(monkeypatch=None) -> Non
     async def fake_fetch(self, ref):
         return RawFetchResult(
             title=ref.title,
-            text="Backend Engineer\nRequirements: Python FastAPI Redis MySQL",
+            text=(
+                "Backend Engineer\nRequirements: Python FastAPI Redis MySQL. "
+                "Responsibilities: build and operate reliable backend services for our customers."
+            ),
             source_url=ref.url,
             source_type="web_page",
             item_type="job_post",
@@ -2917,6 +2928,124 @@ def test_company_career_connector_follows_limited_depth_navigation() -> None:
     )
 
     assert [item.url for item in results] == ["https://example.com/jobs/backend-python"]
+
+
+def test_company_career_extracts_json_ld_and_data_url_jobs() -> None:
+    html = """
+    <html><body>
+      <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"JobPosting",
+         "title":"Machine Learning Engineer","url":"/careers/detail/987654"}
+      </script>
+      <button data-url="/jobs/backend/123456">Backend Engineer</button>
+    </body></html>
+    """
+
+    structured = extract_structured_job_links("https://www.acme.com/careers", html)
+    links = extract_links("https://www.acme.com/careers", html)
+
+    assert [(item.title, item.url) for item in structured] == [
+        ("Machine Learning Engineer", "https://www.acme.com/careers/detail/987654")
+    ]
+    assert [(item.title, item.url) for item in links] == [
+        ("Backend Engineer", "https://www.acme.com/jobs/backend/123456")
+    ]
+
+
+def test_company_career_extracts_job_records_from_dynamic_json() -> None:
+    payload = {
+        "data": {"list": [
+            {"id": 31967, "name": "后端开发工程师", "description": "1、负责服务架构设计、开发和稳定性建设。" * 4,
+             "requirement": "熟悉 Python、数据库和分布式系统。", "workPlaceList": [{"name": "北京"}]},
+            {"id": "filter-1", "name": "职位类别", "description": "太短"},
+        ]}
+    }
+
+    records = extract_dynamic_job_records(payload, "https://jobs.example.com/social")
+
+    assert len(records) == 1
+    assert records[0]["job_id"] == "31967"
+    assert "任职要求" in records[0]["text"]
+    assert "北京" in records[0]["text"]
+    assert dynamic_record_url(records[0]["page_url"], records[0]["job_id"]) == (
+        "https://jobs.example.com/social#official-job-31967"
+    )
+
+
+def test_company_career_allows_only_career_subdomains_in_company_domain() -> None:
+    entry = "https://www.acme.com/careers"
+
+    assert allowed_company_url(entry, "https://jobs.acme.com/position/123456") is True
+    assert allowed_company_url(entry, "https://talent.acme.com/jobs/123456") is True
+    assert allowed_company_url(entry, "https://blog.acme.com/jobs/123456") is False
+    assert allowed_company_url(entry, "https://jobs.acme-evil.com/position/123456") is False
+
+
+def test_company_career_recognizes_localized_details_route_but_not_location_picker() -> None:
+    from app.connectors.company_career import looks_like_job_link
+
+    detail = "https://jobs.example.com/en-us/details/200675978/software-engineer"
+    picker = f"{detail}/locationPicker"
+
+    assert looks_like_job_link(detail, "Software Engineer", ["software"]) is True
+    assert looks_like_job_link(picker, "Where we're hiring", ["software"]) is False
+
+
+def test_company_career_renders_search_routes_even_when_shell_has_navigation() -> None:
+    from app.connectors.company_career import _looks_like_listing_url
+
+    assert _looks_like_listing_url("https://jobs.example.com/en/search?base_query=software") is True
+    assert _looks_like_listing_url("https://jobs.example.com/job-list.html") is True
+
+
+def test_company_career_uses_verified_inline_spa_job_card(monkeypatch) -> None:
+    card_text = (
+        "后端开发工程师-内容平台 深圳 正式 研发 - 后端 职位 ID：A172797 "
+        "1、负责高并发服务架构设计与开发，保障核心业务稳定可靠； "
+        "2、使用 Golang/Python 建设服务平台和数据处理能力； "
+        "3、定位复杂线上问题并持续改进系统性能和工程质量； "
+        "4、参与技术方案评审、代码审查以及服务可观测性体系建设。"
+    )
+    shell = RawFetchResult(
+        title=card_text, text="招聘页面", source_url="https://jobs.example.com/position/7497815305357674770/detail",
+        source_type="web_page", item_type="job_post", metadata={},
+    )
+    fake_fetch = AsyncMock(return_value=shell)
+    monkeypatch.setattr("app.connectors.company_career.UrlConnector.fetch", fake_fetch)
+
+    result = asyncio.run(CompanyCareerConnector().fetch(SourceRef(title=card_text, url=shell.source_url)))
+
+    assert result.title == "后端开发工程师-内容平台"
+    assert result.source_url == shell.source_url
+    assert result.metadata["inline_listing"] is True
+    assert "Python" in result.text
+
+
+def test_empty_company_career_discovery_is_not_completed(monkeypatch=None) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    async def no_results(self, query):
+        return []
+
+    if monkeypatch is not None:
+        monkeypatch.setattr(CompanyCareerConnector, "search", no_results)
+    else:
+        CompanyCareerConnector.search = no_results
+
+    task = create_company_career_task(
+        CompanyCareerTaskRequest(
+            name="Empty official career result",
+            start_urls=["https://example.com/careers"],
+            keywords=["backend"],
+            rate_limit_seconds=0,
+        )
+    )
+
+    assert task.found_count == 0
+    assert task.status == "failed"
+    assert task.errors == ["no verifiable job detail pages were discovered"]
 
 
 def test_task_repository_lease_prevents_duplicate_worker_claims() -> None:
