@@ -114,14 +114,17 @@ class CompanyCareerConnector(SourceConnector):
                         return results
                     if not dynamic_record_matches(record, keywords):
                         continue
-                    record_url = dynamic_record_url(page_url, record["job_id"])
+                    source_page = str(record.get("page_url") or page_url)
+                    if not allowed_company_url(start_url, source_page):
+                        continue
+                    record_url = dynamic_record_url(source_page, record["job_id"])
                     if record_url in seen:
                         continue
                     seen.add(record_url)
                     results.append(SearchResult(
                         title=record["text"], url=record_url, source_type=self.source_type,
                         snippet=record["text"],
-                        metadata={"start_url": start_url, "discovered_on": page_url, "depth": depth,
+                        metadata={"start_url": start_url, "discovered_on": source_page, "depth": depth,
                                   "official_job_id": record["job_id"], "dynamic_json": True},
                     ))
                 candidates = [*extract_structured_job_links(page_url, html), *extract_links(page_url, html)]
@@ -490,17 +493,25 @@ def _walk_json(value):
             yield from _walk_json(child)
 
 
-_DYNAMIC_TITLE_KEYS = ("title", "name", "jobTitle", "jobName", "positionTitle", "positionName", "postName")
+_DYNAMIC_TITLE_KEYS = (
+    "title", "name", "jobTitle", "job_title", "jobName", "positionTitle", "position_title",
+    "positionName", "postName", "post_name",
+)
 _DYNAMIC_ID_KEYS = ("id", "jobId", "job_id", "positionId", "position_id", "postId", "post_id", "jobUnionId", "code")
 _DYNAMIC_DUTY_KEYS = (
-    "description", "jobDescription", "jobDesc", "jobDuty", "duty", "responsibility",
-    "responsibilities", "workContent", "content",
+    "description", "jobDescription", "job_description", "jobDesc", "job_desc", "jobDuty", "job_duty",
+    "duty", "responsibility", "responsibilities", "workContent", "work_content",
 )
 _DYNAMIC_REQUIREMENT_KEYS = (
-    "requirement", "requirements", "jobRequirement", "qualification", "qualifications",
-    "serviceCondition", "condition",
+    "requirement", "requirements", "jobRequirement", "job_requirement", "jobRequire", "job_require",
+    "qualification", "qualifications", "serviceCondition", "service_condition", "workRequire",
+    "work_require", "condition",
 )
-_DYNAMIC_LOCATION_KEYS = ("location", "city", "workPlace", "workplace", "workPlaceList", "workPlaceNameList")
+_DYNAMIC_LOCATION_KEYS = (
+    "location", "city", "workPlace", "work_place", "workplace", "workPlaceList", "work_place_list",
+    "workPlaceNameList", "work_place_name_list", "job_location_list", "workCityName", "work_city_name",
+    "workCityNameList", "work_city_name_list",
+)
 
 
 def extract_dynamic_job_records(payload, base_url: str) -> list[dict]:
@@ -508,6 +519,9 @@ def extract_dynamic_job_records(payload, base_url: str) -> list[dict]:
     records: list[dict] = []
     seen: set[tuple[str, str]] = set()
     for item in _walk_json(payload):
+        field_names = " ".join(str(key).lower() for key in item)
+        if not re.search(r"job|position|require|qualif|duty|responsib|work[_ ]?(?:place|city|location)", field_names):
+            continue
         title = _first_dynamic_text(item, _DYNAMIC_TITLE_KEYS)
         job_id = _first_dynamic_text(item, _DYNAMIC_ID_KEYS)
         duty = _first_dynamic_text(item, _DYNAMIC_DUTY_KEYS)
@@ -549,7 +563,7 @@ def _dynamic_value_text(value) -> str:
         parts = [_dynamic_value_text(child) for child in value[:20]]
         return "、".join(dict.fromkeys(part for part in parts if part))
     if isinstance(value, dict):
-        for key in ("name", "title", "label", "value"):
+        for key in ("name", "title", "label", "value", "city", "location"):
             if key in value:
                 return _dynamic_value_text(value[key])
     return ""
@@ -712,10 +726,12 @@ def _title_matches_keyword(title: str, keyword: str) -> bool:
         "后端", "服务端", "java", "golang", "python", "node.js", "server",
     )) and any(token in title_text for token in ("开发", "研发", "工程师", "架构", "developer", "engineer")):
         return True
-    if "software" in keyword_text and any(token in title_text for token in (
-        "software", "engineer", "developer", "engineering",
-    )):
-        return True
+    if "software" in keyword_text:
+        if any(token in title_text for token in ("software", "developer")):
+            return True
+        conflicting_domains = ("electrical", "mechanical", "hardware", "civil", "construction")
+        if "engineering" in title_text and not any(token in title_text for token in conflicting_domains):
+            return True
     shortened_terms = []
     for suffix in ("开发工程师", "工程师", "开发", "实习生", "专家", "经理"):
         shortened = keyword_text.removesuffix(suffix).strip()

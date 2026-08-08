@@ -2972,6 +2972,44 @@ def test_company_career_extracts_job_records_from_dynamic_json() -> None:
     )
 
 
+def test_company_career_dynamic_json_supports_huawei_field_names() -> None:
+    payload = {"data": {"records": [{
+        "jobId": "115054", "jobName": "AI算力调度专家",
+        "jobDesc": "1、负责大规模分布式调度系统设计与实现。" * 5,
+        "jobRequire": "熟悉分布式系统、调度算法和 Python。",
+        "workPlace": "深圳",
+    }]}}
+
+    records = extract_dynamic_job_records(payload, "https://career.example.com/social-job-list")
+
+    assert len(records) == 1
+    assert records[0]["title"] == "AI算力调度专家"
+    assert "熟悉分布式系统" in records[0]["text"]
+
+
+def test_company_career_dynamic_json_supports_snake_case_fields() -> None:
+    payload = {"data": {"items": [{
+        "job_id": "M2084173325888331778", "job_title": "算法专家（游戏图形）",
+        "job_desc": "岗位职责：负责移动端游戏渲染算法的技术洞察、规划与产品集成。" * 4,
+        "job_location_list": [{"city": "上海", "location": "浦东新区"}],
+    }]}}
+
+    records = extract_dynamic_job_records(payload, "https://hr.example.com/jobs")
+
+    assert len(records) == 1
+    assert records[0]["job_id"] == "M2084173325888331778"
+    assert "上海" in records[0]["text"]
+
+
+def test_company_career_dynamic_json_rejects_generic_articles() -> None:
+    payload = {"articles": [{
+        "id": "story-1", "title": "员工故事",
+        "description": "这是一篇很长的员工成长故事，并不是一个在招职位。" * 10,
+    }]}
+
+    assert extract_dynamic_job_records(payload, "https://jobs.example.com/") == []
+
+
 def test_company_career_allows_only_career_subdomains_in_company_domain() -> None:
     entry = "https://www.acme.com/careers"
 
@@ -2989,6 +3027,8 @@ def test_company_career_recognizes_localized_details_route_but_not_location_pick
 
     assert looks_like_job_link(detail, "Software Engineer", ["software"]) is True
     assert looks_like_job_link(picker, "Where we're hiring", ["software"]) is False
+    electrical = "https://jobs.example.com/en-us/details/200675979/senior-electrical-engineer"
+    assert looks_like_job_link(electrical, "Senior Electrical Engineer", ["software"]) is False
 
 
 def test_company_career_renders_search_routes_even_when_shell_has_navigation() -> None:
