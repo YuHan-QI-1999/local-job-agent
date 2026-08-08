@@ -5,6 +5,7 @@ import asyncio
 import shutil
 import json
 import threading
+import pytest
 from unittest.mock import AsyncMock
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1370,7 +1371,7 @@ def test_task_worker_once_recovers_unfinished_tasks(monkeypatch=None) -> None:
     assert recovered.imported_count == 1
 
 
-def test_company_career_task_discovers_same_origin_jobs(monkeypatch=None) -> None:
+def test_company_career_task_discovers_same_origin_jobs(monkeypatch) -> None:
     if TEST_DATA_DIR.exists():
         shutil.rmtree(TEST_DATA_DIR)
     init_db()
@@ -1400,14 +1401,8 @@ def test_company_career_task_discovers_same_origin_jobs(monkeypatch=None) -> Non
             metadata={},
         )
 
-    if monkeypatch is not None:
-        monkeypatch.setattr(CompanyCareerConnector, "fetch_html", fake_fetch_html)
-        monkeypatch.setattr("app.connectors.company_career.UrlConnector.fetch", fake_fetch)
-    else:
-        CompanyCareerConnector.fetch_html = fake_fetch_html
-        from app.connectors import company_career
-
-        company_career.UrlConnector.fetch = fake_fetch
+    monkeypatch.setattr(CompanyCareerConnector, "fetch_html", fake_fetch_html)
+    monkeypatch.setattr("app.connectors.company_career.UrlConnector.fetch", fake_fetch)
 
     task = create_company_career_task(
         CompanyCareerTaskRequest(
@@ -2951,6 +2946,39 @@ def test_company_career_extracts_json_ld_and_data_url_jobs() -> None:
         ("Backend Engineer", "https://www.acme.com/jobs/backend/123456")
     ]
 
+    assert extract_links("https://www.acme.com/careers", '<a href="">Empty target</a>') == []
+    accessible = extract_links(
+        "https://www.acme.com/careers",
+        '<a href="/job/342222" aria-labelledby="342222" data-lja-title="Principal Software Engineer"></a>',
+    )
+    assert [(item.title, item.url) for item in accessible] == [
+        ("Principal Software Engineer", "https://www.acme.com/job/342222")
+    ]
+
+
+def test_company_career_fetch_html_accepts_missing_content_type(monkeypatch) -> None:
+    from app.connectors import company_career
+
+    class HeaderlessResponse:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def geturl(self):
+            return "https://jobs.example.com/careers"
+
+        def read(self, _size=-1):
+            return b"<html><title>Careers</title></html>"
+
+    monkeypatch.setattr(company_career, "validate_public_http_url", lambda _url: None)
+    monkeypatch.setattr(company_career.urllib.request, "urlopen", lambda *_args, **_kwargs: HeaderlessResponse())
+
+    assert "Careers" in CompanyCareerConnector().fetch_html("https://jobs.example.com/careers")
+
 
 def test_company_career_extracts_job_records_from_dynamic_json() -> None:
     payload = {
@@ -3029,6 +3057,8 @@ def test_company_career_recognizes_localized_details_route_but_not_location_pick
     assert looks_like_job_link(picker, "Where we're hiring", ["software"]) is False
     electrical = "https://jobs.example.com/en-us/details/200675979/senior-electrical-engineer"
     assert looks_like_job_link(electrical, "Senior Electrical Engineer", ["software"]) is False
+    language_switcher = "https://careers.example.com/fr/positions/?query=software"
+    assert looks_like_job_link(language_switcher, "Français", ["software"]) is False
 
 
 def test_company_career_renders_search_routes_even_when_shell_has_navigation() -> None:
@@ -3059,6 +3089,46 @@ def test_company_career_uses_verified_inline_spa_job_card(monkeypatch) -> None:
     assert result.source_url == shell.source_url
     assert result.metadata["inline_listing"] is True
     assert "Python" in result.text
+
+
+def test_company_career_rejects_filled_job_detail() -> None:
+    from app.connectors.company_career import validate_job_detail
+
+    text = (
+        "Software Development Engineer. We're sorry, the job you are trying to apply for has been filled. "
+        "Responsibilities and qualifications from the previous posting remain visible for reference. " * 3
+    )
+    result = RawFetchResult(
+        title="Software Development Engineer", text=text,
+        source_url="https://jobs.example.com/job/closed", source_type="company_career",
+        item_type="job_post", metadata={},
+    )
+
+    with pytest.raises(ValueError):
+        validate_job_detail(result, SourceRef(title=result.title, url=result.source_url))
+
+
+def test_company_career_rejects_footer_responsibility_as_job_content() -> None:
+    from app.connectors.company_career import has_verifiable_job_content
+
+    template = (
+        "Careers Newsroom Corporate responsibility Investor Relations Supply chain Trust Center "
+        "Privacy Terms of Use Cookie preferences Adobe products and support links " * 8
+    )
+
+    assert has_verifiable_job_content(template) is False
+
+
+def test_company_career_accepts_multilingual_job_sections() -> None:
+    from app.connectors.company_career import has_verifiable_job_content
+
+    portuguese = (
+        "Pessoa Desenvolvedora de Software. Responsabilidades: colaborar em equipe ágil, escrever código e "
+        "implementar novas funcionalidades. Requisitos: graduação em ciência da computação, experiência com "
+        "Python e capacidade para resolver problemas complexos em sistemas distribuídos."
+    )
+
+    assert has_verifiable_job_content(portuguese) is True
 
 
 def test_empty_company_career_discovery_is_not_completed(monkeypatch=None) -> None:

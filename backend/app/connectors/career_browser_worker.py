@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from html import escape
 from pathlib import Path
 
 from app.connectors.company_career import allowed_company_url, extract_dynamic_job_records
@@ -115,7 +116,25 @@ async def render(url: str) -> dict:
                             continue
                     if output_page is not page or records:
                         break
+        # Preserve accessible names for overlay links whose visible job title
+        # lives in a sibling referenced by aria-labelledby.
+        await output_page.eval_on_selector_all(
+            "a[href][aria-labelledby]",
+            """nodes => nodes.forEach(node => {
+                if ((node.textContent || '').trim()) return;
+                const ids = (node.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean);
+                const text = ids.map(id => document.getElementById(id)?.innerText || '').join(' ').trim();
+                if (text) node.setAttribute('data-lja-title', text);
+            })""",
+        )
         html = await output_page.content()
+        try:
+            visible_text = await output_page.locator("body").inner_text(timeout=10_000)
+        except Exception:
+            visible_text = ""
+        if visible_text:
+            visible_section = f'<section data-lja-visible-text="1">{escape(visible_text[:200_000])}</section>'
+            html = html.replace("</body>", f"{visible_section}</body>", 1)
         await browser.close()
     return {"html": html, "records": records[:100]}
 

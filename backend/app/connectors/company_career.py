@@ -15,7 +15,7 @@ from pathlib import Path
 from html import unescape
 
 from app.connectors.base import RawFetchResult, SearchQuery, SearchResult, SourceConnector, SourceRef
-from app.connectors.url import UrlConnector, guess_title, normalize_space, strip_tags
+from app.connectors.url import UrlConnector, guess_title, html_to_text, normalize_space, strip_tags
 from app.connectors.http_safety import read_bounded, validate_public_http_url
 
 
@@ -186,7 +186,7 @@ class CompanyCareerConnector(SourceConnector):
             pass
 
         rendered = self.fetch_rendered_html(ref.url)
-        rendered_text = normalize_space(unescape(strip_tags(rendered))) if rendered else ""
+        rendered_text = html_to_text(rendered) if rendered else ""
         rendered_result = RawFetchResult(
             title=ref.title or guess_title(rendered) or result.title, text=rendered_text,
             source_url=ref.url, source_type=self.source_type, item_type="job_post",
@@ -347,7 +347,7 @@ class CompanyCareerConnector(SourceConnector):
         )
         with urllib.request.urlopen(request, timeout=20) as response:
             validate_public_http_url(response.geturl() if hasattr(response, "geturl") else url)
-            content_type = response.headers.get("content-type", "")
+            content_type = response.headers.get("content-type", "") or ""
             raw = read_bounded(response)
         encoding = "utf-8"
         match = re.search(r"charset=([\w.-]+)", content_type, re.IGNORECASE)
@@ -425,7 +425,9 @@ def extract_links(base_url: str, html: str) -> list[LinkCandidate]:
     links: list[LinkCandidate] = []
     seen: set[str] = set()
 
-    def append_candidate(href: str, body: str) -> None:
+    def append_candidate(href: str | None, body: str, fallback_title: str = "") -> None:
+        if href is None:
+            return
         href = unescape(href).strip().replace("\\/", "/")
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             return
@@ -433,7 +435,7 @@ def extract_links(base_url: str, html: str) -> list[LinkCandidate]:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in {"http", "https"}:
             return
-        title = normalize_space(unescape(strip_tags(body))) or url
+        title = normalize_space(unescape(strip_tags(body))) or normalize_space(unescape(fallback_title)) or url
         normalized_url = remove_fragment(url)
         if normalized_url not in seen:
             seen.add(normalized_url)
@@ -442,9 +444,16 @@ def extract_links(base_url: str, html: str) -> list[LinkCandidate]:
     # Parse anchors separately. A single regex over divs and anchors loses all
     # nested anchors because regular-expression matches do not overlap.
     for match in re.finditer(r"(?is)<a\b(?P<attrs>[^>]*)>(?P<body>.*?)</a>", html):
-        target = re.search(r"(?is)href\s*=\s*(?:([\"'])(.*?)\1|([^\s>]+))", match.group("attrs"))
+        attrs = match.group("attrs")
+        target = re.search(r"(?is)href\s*=\s*(?:([\"'])(.*?)\1|([^\s>]+))", attrs)
         if target:
-            append_candidate(target.group(2) or target.group(3), match.group("body"))
+            fallback = re.search(
+                r"(?is)(?:data-lja-title|aria-label|title)\s*=\s*(?:([\"'])(.*?)\1|([^\s>]+))", attrs
+            )
+            append_candidate(
+                target.group(2) or target.group(3), match.group("body"),
+                (fallback.group(2) or fallback.group(3)) if fallback else "",
+            )
 
     # Modern career sites also put targets on buttons/cards via data-* attrs.
     element_pattern = re.compile(r"(?is)<(?P<tag>button|div|li|article)\b(?P<attrs>[^>]*)>(?P<body>.*?)</(?P=tag)>")
@@ -641,6 +650,8 @@ def looks_like_job_link(url: str, title: str, keywords: list[str]) -> bool:
         and any(token in parsed_path for token in ("job", "position", "career", "recruit", "detail"))
     )
     id_query_signal = bool(query_keys & {"jobid", "job_id", "postid", "post_id", "positionid", "position_id", "jobunionid"})
+    if _looks_like_listing_url(url) and not id_query_signal:
+        return False
     default_signal = any(keyword.lower() in haystack for keyword in ("position", "vacancy", "opening", "recruit", "hire", "招聘", "职位", "岗位", "校招", "社招", "实习"))
     default_terms = {keyword.lower() for keyword in DEFAULT_JOB_KEYWORDS}
     specific_keywords = [keyword for keyword in keywords if keyword not in default_terms]
@@ -670,7 +681,11 @@ def validate_job_detail(result: RawFetchResult, ref: SourceRef) -> None:
     text = normalize_space(result.text)
     lowered = text.lower()
     title = normalize_space(result.title or ref.title or "")
-    error_signal = any(token in lowered[:500] for token in ("page not found", "页面不存在", "职位已下线", "job not found"))
+    error_signal = any(token in lowered for token in (
+        "page not found", "页面不存在", "职位已下线", "职位已关闭", "职位停止招聘",
+        "job not found", "job has been filled", "position has been filled",
+        "job you are trying to apply for has been filled", "no longer accepting applications",
+    ))
     if error_signal or not title or not has_verifiable_job_content(text):
         raise ValueError("official page did not contain a verifiable job description")
 
@@ -680,7 +695,28 @@ def has_verifiable_job_content(text: str) -> bool:
     lowered = normalized.lower()
     if len(normalized) < 80:
         return False
-    if any(signal in lowered for signal in JOB_CONTENT_SIGNALS):
+    chinese_sections = (
+        "岗位职责", "工作职责", "职位描述", "工作内容", "任职要求", "岗位要求", "任职资格",
+    )
+    if any(signal in normalized for signal in chinese_sections):
+        return True
+    duty_signal = any(signal in lowered for signal in (
+        "responsibilities", "job description", "what you'll do", "what you will do",
+    ))
+    requirement_signal = any(signal in lowered for signal in (
+        "qualifications", "requirements", "who you are", "what we're looking for", "what we are looking for",
+    ))
+    if duty_signal and requirement_signal:
+        return True
+    multilingual_sections = (
+        (("responsabilidades",), ("requisitos", "qualificações", "qualificacoes")),
+        (("responsabilités", "responsabilites", "missions"), ("qualifications", "exigences", "compétences", "competences")),
+        (("aufgaben", "verantwortlichkeiten"), ("qualifikationen", "anforderungen", "ihr profil")),
+    )
+    if any(
+        any(duty in lowered for duty in duties) and any(requirement in lowered for requirement in requirements)
+        for duties, requirements in multilingual_sections
+    ):
         return True
     # Several official SPA cards omit section headings but include a stable
     # position identifier followed by a substantial description.
