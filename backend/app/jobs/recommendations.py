@@ -21,21 +21,39 @@ def list_recommendations(target_id: str, review_status: str = "inbox", limit: in
     resume = get_resume(resume_id) if resume_id else None
     resume_skills = [str(value).strip() for value in (resume.profile.get("skills", []) if resume else []) if str(value).strip()]
     jobs = list_jobs(limit=500)
-    candidates = [
-        job for job in jobs
-        if (not review_status or job.review_status == review_status)
-        and not _is_low_quality_job(job)
-        and _has_direction_match(job, target)
-    ]
     feedback = _feedback_profile(target_id)
+    candidates = []
+    direction_matched_count = 0
+    exclusion_counts: defaultdict[str, int] = defaultdict(int)
+    for job in jobs:
+        if (review_status and job.review_status != review_status) or _is_low_quality_job(job):
+            continue
+        if not _has_direction_match(job, target):
+            continue
+        direction_matched_count += 1
+        conflict = _hard_eligibility_conflict(job, target, feedback)
+        if conflict:
+            exclusion_counts[conflict] += 1
+            continue
+        candidates.append(job)
     duplicates = _duplicate_groups(jobs)
     items = [
         _score_job(job, target, feedback, duplicates.get(job.id, []), resume_skills)
         for job in candidates
     ]
+    # A recommendation is an affirmative shortlist, not a diagnostics dump.
+    # Conflicting jobs remain available under the complete local collection.
+    conflict_count = sum(bool(item.conflicts) for item in items)
+    if conflict_count:
+        exclusion_counts["remaining_conflict"] += conflict_count
+    items = [item for item in items if not item.conflicts]
     items.sort(key=lambda item: (item.rank_score, item.job.first_seen_at or ""), reverse=True)
     ranked = [item.model_copy(update={"priority_rank": index, "priority_label": _priority_label(item.rank_score)}) for index, item in enumerate(items[:limit], 1)]
-    return JobRecommendationListResponse(items=ranked, learned_feedback_count=feedback["count"])
+    return JobRecommendationListResponse(
+        items=ranked, learned_feedback_count=feedback["count"],
+        direction_matched_count=direction_matched_count,
+        exclusion_counts=dict(exclusion_counts),
+    )
 
 
 def _score_job(job, target, feedback: dict, related_ids: list[str], resume_skills: list[str] | None = None) -> JobRecommendationResponse:
@@ -46,8 +64,8 @@ def _score_job(job, target, feedback: dict, related_ids: list[str], resume_skill
     conflicts: list[str] = []
     effects: list[str] = []
 
-    core_matches = [value for value in target.roles if _normalize(value) in haystack]
-    alias_matches = [value for value in target.role_aliases if _normalize(value) in haystack]
+    core_matches = [value for value in target.roles if _role_matches(value, haystack)]
+    alias_matches = [value for value in target.role_aliases if _role_matches(value, haystack)]
     locked_matches = [value for value in target.locked_keywords if _normalize(value) in haystack]
     suggested_matches = [value for value in target.suggested_keywords if _normalize(value) in haystack]
     preferred_matches = [value for value in target.include_keywords if _normalize(value) in haystack]
@@ -166,14 +184,108 @@ def _has_direction_match(job, target) -> bool:
     haystack = _normalize(f"{job.title} {job.description} {' '.join(job.skills)}")
     roles = [*target.roles, *target.role_aliases]
     for role in roles:
-        normalized = _normalize(role)
-        if normalized and normalized in haystack:
+        if _role_matches(role, haystack):
             return True
         tokens = [_normalize(token) for token in re.split(r"[\s/、·,，+-]+", role) if _normalize(token)]
         if len(tokens) >= 2 and sum(token in haystack for token in tokens) >= 2:
             return True
     skill_terms = [*target.locked_keywords, *target.include_keywords]
     return bool(skill_terms) and sum(_normalize(term) in haystack for term in skill_terms if _normalize(term)) >= min(2, len(skill_terms))
+
+
+def _hard_eligibility_conflict(job, target, feedback: dict) -> str | None:
+    """Reject known hard conflicts before relevance scoring.
+
+    Unknown optional fields can still be ranked for normal social recruitment,
+    but student-only directions require explicit campus/internship evidence.
+    Collected jobs are not deleted; they simply stay out of recommendations.
+    """
+    haystack = _normalize(f"{job.title} {job.description} {' '.join(job.skills)}")
+    if any(_normalize(value) in haystack for value in target.exclude_keywords if _normalize(value)):
+        return "excluded_keyword"
+
+    company_key = _normalize(job.company_name_raw or "")
+    if company_key and company_key in feedback["blocked_companies"]:
+        return "blocked_company"
+    if _normalize(job.title) in feedback["rejected_titles"]:
+        return "rejected_title"
+
+    if target.cities:
+        if not job.city:
+            return "city_unknown"
+        if not any(_city_matches(job.city, city) for city in target.cities):
+            return "city_mismatch"
+
+    wanted_candidate_types = _normalized_candidate_types([
+        *target.candidate_types,
+        *([target.candidate_type] if target.candidate_type else []),
+        *([target.job_type] if target.job_type else []),
+    ])
+    actual_candidate_type = _infer_candidate_type(job)
+    if wanted_candidate_types:
+        student_only = wanted_candidate_types <= {"campus", "internship"}
+        if student_only and actual_candidate_type not in wanted_candidate_types:
+            return "candidate_type_unverified" if actual_candidate_type == "unknown" else "candidate_type_mismatch"
+        if actual_candidate_type != "unknown" and actual_candidate_type not in wanted_candidate_types:
+            return "candidate_type_mismatch"
+
+    salary_range = _salary_range_k(job.salary_text)
+    if salary_range and (target.salary_min_k is not None or target.salary_max_k is not None):
+        wanted_min = target.salary_min_k if target.salary_min_k is not None else 0
+        wanted_max = target.salary_max_k if target.salary_max_k is not None else float("inf")
+        if salary_range[1] < wanted_min or salary_range[0] > wanted_max:
+            return "salary_mismatch"
+
+    if target.education and job.education:
+        candidate_level = _education_level(target.education)
+        required_level = _education_level(job.education)
+        if candidate_level is not None and required_level is not None and candidate_level < required_level:
+            return "education_mismatch"
+
+    wanted_experience_ranges = [item for value in target.experiences for item in [_experience_range(value)] if item]
+    if not wanted_experience_ranges and target.experience:
+        legacy_range = _experience_range(target.experience)
+        wanted_experience_ranges = [legacy_range] if legacy_range else []
+    required_experience = _experience_range(job.experience)
+    if wanted_experience_ranges and required_experience and not any(
+        wanted[1] >= required_experience[0] and wanted[0] <= required_experience[1]
+        for wanted in wanted_experience_ranges
+    ):
+        return "experience_mismatch"
+    return None
+
+
+def _city_matches(job_city: str, wanted_city: str) -> bool:
+    actual = _normalize(job_city)
+    wanted = _normalize(wanted_city)
+    return bool(actual and wanted and (wanted in actual or actual in wanted))
+
+
+def _normalized_candidate_types(values) -> set[str]:
+    result: set[str] = set()
+    for value in values or []:
+        normalized = _normalize(str(value))
+        if any(token in normalized for token in ("实习", "intern")):
+            result.add("internship")
+        elif any(token in normalized for token in ("校招", "应届", "校园", "graduate", "campus")):
+            result.add("campus")
+        elif any(token in normalized for token in ("社招", "社会招聘", "experienced", "全职")):
+            result.add("social")
+    return result
+
+
+def _infer_candidate_type(job) -> str:
+    text = _normalize(f"{job.title} {job.description} {job.source_url or ''}")
+    if any(token in text for token in ("实习", "internship", "intern")):
+        return "internship"
+    if any(token in text for token in ("校园招聘", "校招", "应届生", "应届毕业生", "graduate", "campus")):
+        return "campus"
+    if any(token in text for token in ("社会招聘", "社招", "experienced", "offcampus")):
+        return "social"
+    required_experience = _experience_range(job.experience)
+    if required_experience and required_experience[0] >= 1:
+        return "social"
+    return "unknown"
 
 
 def _is_low_quality_job(job) -> bool:
@@ -254,6 +366,16 @@ def _normalize(value: str) -> str:
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", value.lower())
 
 
+def _role_matches(role: str, normalized_haystack: str) -> bool:
+    """Match common role wording variants without broad semantic guessing."""
+    normalized_role = _normalize(role)
+    if normalized_role and normalized_role in normalized_haystack:
+        return True
+    canonical_role = normalized_role.replace("服务端", "后端").replace("研发", "开发")
+    canonical_haystack = normalized_haystack.replace("服务端", "后端").replace("研发", "开发")
+    return bool(canonical_role and canonical_role in canonical_haystack)
+
+
 def _normalize_title(value: str) -> str:
     normalized = re.sub(r"(高级|资深|初级|专家|工程师|顾问|校招|社招)", "", value, flags=re.IGNORECASE)
     return _normalize(normalized)
@@ -288,7 +410,9 @@ def _experience_range(value: str | None) -> tuple[int, int] | None:
     normalized = value.replace(" ", "")
     if "不限" in normalized:
         return 0, 99
-    if "应届" in normalized or "无经验" in normalized:
+    if "在校" in normalized:
+        return 0, 0
+    if "应届" in normalized or "无经验" in normalized or "1年以内" in normalized:
         return 0, 1
     match = re.search(r"(\d+)\s*[-~至]\s*(\d+)\s*年", normalized)
     if match:

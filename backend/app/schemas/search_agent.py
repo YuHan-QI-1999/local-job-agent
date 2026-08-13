@@ -67,6 +67,25 @@ class TargetCompanyUpsert(BaseModel):
 
 class TargetCompanyResponse(TargetCompanyUpsert):
     id: str
+    stored_job_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class CareerSiteRegistryItem(BaseModel):
+    company_name: str
+    career_url: str
+    search_url_template: str | None = None
+    status: Literal["candidate", "verified", "failing", "rejected"]
+    supports_detail: bool
+    country_code: str = "CN"
+    source_name: str | None = None
+    source_url: str | None = None
+    success_count: int = 0
+    failure_count: int = 0
+    last_checked_at: str | None = None
+    last_success_at: str | None = None
+    last_error: str | None = None
     created_at: str
     updated_at: str
 
@@ -75,7 +94,7 @@ class CompanyDiscoveryRequest(BaseModel):
     target_id: str
     resume_id: str | None = None
     max_companies: int = Field(default=20, ge=1, le=50)
-    jobs_per_company: int = Field(default=5, ge=1, le=20)
+    jobs_per_company: int = Field(default=100, ge=1, le=200)
     search_base_url: str | None = None
     execute_immediately: bool = True
 
@@ -96,9 +115,10 @@ class SearchPlanCreateRequest(BaseModel):
     public_sites: list[str] = []
     max_results_per_step: int = Field(default=20, ge=1, le=100)
     max_pages_per_company: int = Field(default=20, ge=1, le=100)
-    max_jobs_per_company: int = Field(default=5, ge=1, le=20)
+    max_jobs_per_company: int = Field(default=100, ge=1, le=200)
     max_depth: int = Field(default=2, ge=0, le=4)
     rate_limit_seconds: float = Field(default=1.0, ge=0.2, le=30)
+    refresh_existing: bool = True
     platform_modes: list[Literal["condition_form", "search_url", "current_page"]] = []
     platform_connectors: list[str] = []
     platform_search_urls: dict[str, str] = {}

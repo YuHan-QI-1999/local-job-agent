@@ -72,6 +72,7 @@ class ParsedJob:
     salary_text: str | None = None
     education: str | None = None
     experience: str | None = None
+    job_type: str | None = None
     description: str = ""
     duties: list[str] = field(default_factory=list)
     requirements: list[str] = field(default_factory=list)
@@ -146,13 +147,23 @@ def parse_job_text(text: str, fallback_title: str = "Untitled Job") -> ParsedJob
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     title = fallback_title
     for line in lines[:8]:
+        if re.match(r"^(?:公司|工作地点|地点|城市)\s*[：:]", line):
+            continue
         if len(line) <= 80 and not re.search(r"\d+\s*[kK]|薪|工资|地点|城市", line):
             title = line
             break
 
     salary = first_match(text, [r"\d{1,3}\s*[-~]\s*\d{1,3}\s*[kK]", r"\d{4,6}\s*[-~]\s*\d{4,6}"])
     education = first_match(text, ["博士", "硕士", "本科", "大专", "学历不限"])
-    experience = first_match(text, [r"\d+\s*[-~]\s*\d+\s*年", r"\d+\s*年(?:以上)?", "经验不限", "应届"])
+    # Keep graduation/calendar years such as “2026年9月” out of work
+    # experience.  Real experience ranges in job descriptions are normally
+    # one or two digits.
+    experience = first_match(text, [
+        r"(?<!\d)\d{1,2}\s*[-~至]\s*\d{1,2}\s*年",
+        r"(?<!\d)\d{1,2}\s*年(?:以上)?",
+        "经验不限", "应届",
+    ])
+    job_type = first_match(text, ["实习生", "实习", "校园招聘", "校招", "应届生", "社会招聘", "社招", "全职", "兼职"])
     city = first_match(text, ["北京", "上海", "深圳", "广州", "杭州", "成都", "南京", "武汉", "西安", "苏州", "长沙", "厦门", "重庆", "天津", "郑州"])
 
     all_headings = [
@@ -183,6 +194,7 @@ def parse_job_text(text: str, fallback_title: str = "Untitled Job") -> ParsedJob
         salary_text=salary,
         education=education,
         experience=experience,
+        job_type=job_type,
         description=text,
         duties=duties[:20],
         requirements=requirements[:30],

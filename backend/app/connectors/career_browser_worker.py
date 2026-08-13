@@ -2,21 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from html import escape
 from pathlib import Path
+from urllib.parse import urlparse
 
 from app.connectors.company_career import allowed_company_url, extract_dynamic_job_records
 from app.connectors.http_safety import validate_public_http_url
 
 
-async def render(url: str) -> dict:
+async def render(url: str, keywords: list[str] | None = None, options: dict | None = None) -> dict:
     from playwright.async_api import async_playwright
 
     validate_public_http_url(url)
     records: list[dict] = []
     seen: set[tuple[str, str]] = set()
     pending: set[asyncio.Task] = set()
+    options = options or {}
+    max_records = min(200, max(1, int(options.get("max_records", 100))))
+    wanted_cities = [str(value).strip() for value in options.get("cities", []) if str(value).strip()]
 
     async with async_playwright() as playwright:
         candidates = (
@@ -40,11 +45,16 @@ async def render(url: str) -> dict:
                 payload = await response.json()
             except Exception:
                 return
-            try:
-                response_page_url = response.frame.page.url
-            except Exception:
-                response_page_url = url
-            for record in extract_dynamic_job_records(payload, response_page_url or url):
+            # Keep the channel selected by the caller. Some SPAs briefly
+            # rewrite history to a social landing route while their campus API
+            # response is still in flight; using page.url would then generate
+            # a social detail link for a genuine internship record.
+            response_page_url = url
+            response_url = response.url.lower()
+            allow_listing = bool(re.search(r"(?:job|position|recruit).*(?:list|query|search)|(?:list|query|search).*(?:job|position)", response_url))
+            for record in extract_dynamic_job_records(
+                payload, response_page_url or url, allow_listing=allow_listing,
+            ):
                 key = (record["job_id"], record["title"])
                 if key not in seen:
                     seen.add(key)
@@ -56,18 +66,51 @@ async def render(url: str) -> dict:
             task.add_done_callback(pending.discard)
 
         context.on("response", schedule_response)
-        await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
-        await page.wait_for_timeout(8_000)
+        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        await page.wait_for_timeout(4_000)
+        parsed_input = urlparse(url)
+        if parsed_input.hostname == "jobs.bilibili.com":
+            match = re.search(r"/social/positions/(\d+)", parsed_input.path)
+            if match:
+                try:
+                    detail_response = await context.request.get(
+                        f"https://jobs.bilibili.com/api/srs/position/detail/{match.group(1)}",
+                        headers={"X-Channel": "social"}, timeout=15_000,
+                    )
+                    detail_payload = await detail_response.json()
+                    for record in extract_dynamic_job_records(detail_payload, url):
+                        key = (record["job_id"], record["title"])
+                        if key not in seen:
+                            seen.add(key)
+                            records.append(record)
+                except Exception:
+                    pass
         if pending:
             await asyncio.gather(*list(pending), return_exceptions=True)
         output_page = page
+        if not records and parsed_input.hostname == "talent.alibaba.com":
+            try:
+                entry = page.get_by_text("进入招聘官网", exact=True).first
+                if await entry.is_visible():
+                    await entry.click(timeout=5_000)
+                    await page.wait_for_timeout(1_000)
+                    candidate = context.pages[-1]
+                    if allowed_company_url(url, candidate.url):
+                        output_page = candidate
+                        await output_page.wait_for_load_state("domcontentloaded", timeout=30_000)
+                        await output_page.wait_for_timeout(4_000)
+                        if pending:
+                            await asyncio.gather(*list(pending), return_exceptions=True)
+            except Exception:
+                pass
         if not records:
             # Some company-owned landing pages open their actual job list in a
             # new tab only after a semantic “all jobs” action. Follow only a
             # unique, visible intent label; ambiguous controls are left alone.
             action_labels = (
                 "查看全部社招岗位", "查看全部社会招聘岗位", "全部社招岗位", "全部社会招聘岗位",
-                "查看全部职位", "全部职位", "View all jobs", "Search jobs", "Experienced hires",
+                "查看全部职位", "全部职位", "所有职位", "职位搜索", "社会招聘", "社招职位",
+                "View all jobs", "Search jobs", "Experienced hires",
             )
             for label in action_labels:
                 locator = page.get_by_text(label, exact=True)
@@ -85,7 +128,7 @@ async def render(url: str) -> dict:
                     elif candidate.url != url:
                         del records[record_count_before_click:]
                         break
-                    await output_page.wait_for_timeout(8_000)
+                    await output_page.wait_for_timeout(4_000)
                     if pending:
                         await asyncio.gather(*list(pending), return_exceptions=True)
                     break
@@ -106,7 +149,7 @@ async def render(url: str) -> dict:
                             if candidate.url != url and allowed_company_url(url, candidate.url):
                                 output_page = candidate
                                 await candidate.wait_for_load_state("domcontentloaded", timeout=30_000)
-                                await output_page.wait_for_timeout(8_000)
+                                await output_page.wait_for_timeout(4_000)
                                 if pending:
                                     await asyncio.gather(*list(pending), return_exceptions=True)
                             elif candidate.url != url:
@@ -116,6 +159,78 @@ async def render(url: str) -> dict:
                             continue
                     if output_page is not page or records:
                         break
+        keyword = next((str(value).strip() for value in (keywords or []) if str(value).strip()), "")
+        if parsed_input.hostname in {"campus.kuaishou.cn", "talent.antgroup.com"} and (
+            "campus" in parsed_input.path or "campus" in parsed_input.fragment
+        ):
+            # These student pages already return the current catalog in one
+            # public response. Their visible search control can redirect to a
+            # social shell and discard the campus response, so filter locally.
+            keyword = ""
+        if wanted_cities:
+            city_filter = output_page.locator('[data-test="TreeFilterCity"]')
+            for city in wanted_cities:
+                locator = city_filter.get_by_text(city, exact=True).first
+                try:
+                    if not await locator.is_visible():
+                        continue
+                    await locator.click(timeout=3_000)
+                    await output_page.wait_for_timeout(3_000)
+                    if pending:
+                        await asyncio.gather(*list(pending), return_exceptions=True)
+                    break
+                except Exception:
+                    continue
+        if keyword:
+            placeholders = (
+                "搜索职位", "搜索岗位", "请输入职位关键词", "请输入岗位关键词", "职位关键词",
+                "输入关键词搜索更多职位", "输入关键字，如",
+                "Search jobs", "Search by keyword", "Keywords",
+            )
+            for placeholder in placeholders:
+                locator = output_page.get_by_placeholder(re.compile(re.escape(placeholder), re.I)).first
+                try:
+                    if not await locator.is_visible():
+                        continue
+                    await locator.fill(keyword, timeout=3_000)
+                    await locator.press("Enter", timeout=3_000)
+                    await output_page.wait_for_timeout(4_000)
+                    if pending:
+                        await asyncio.gather(*list(pending), return_exceptions=True)
+                    break
+                except Exception:
+                    continue
+        # Capture successive public list pages until the requested catalog
+        # budget is satisfied. Detail pages are still fetched separately and
+        # deduplicated by their stable official URL.
+        card_html: list[str] = []
+        max_list_pages = min(20, max(1, (max_records + 9) // 10))
+        for _ in range(max_list_pages):
+            try:
+                cards = await output_page.locator('a[data-id][href*="/position/"]').evaluate_all(
+                    "nodes => nodes.map(node => node.outerHTML)"
+                )
+                card_html.extend(str(card) for card in cards)
+            except Exception:
+                pass
+            if len(records) >= max_records:
+                break
+            next_page = output_page.locator(
+                'li[title="下一页"]:not(.atsx-pagination-disabled), '
+                'button[aria-label="Next"]:not([disabled])'
+            ).first
+            try:
+                if not await next_page.is_visible():
+                    break
+                previous_count = len(records)
+                await next_page.click(timeout=3_000)
+                await output_page.wait_for_timeout(2_500)
+                if pending:
+                    await asyncio.gather(*list(pending), return_exceptions=True)
+                if len(records) <= previous_count:
+                    break
+            except Exception:
+                break
         # Preserve accessible names for overlay links whose visible job title
         # lives in a sibling referenced by aria-labelledby.
         await output_page.eval_on_selector_all(
@@ -128,6 +243,10 @@ async def render(url: str) -> dict:
             })""",
         )
         html = await output_page.content()
+        if card_html:
+            html = html.replace(
+                "</body>", f'<section data-lja-collected-cards="1">{"".join(dict.fromkeys(card_html))}</section></body>', 1,
+            )
         try:
             visible_text = await output_page.locator("body").inner_text(timeout=10_000)
         except Exception:
@@ -136,13 +255,27 @@ async def render(url: str) -> dict:
             visible_section = f'<section data-lja-visible-text="1">{escape(visible_text[:200_000])}</section>'
             html = html.replace("</body>", f"{visible_section}</body>", 1)
         await browser.close()
-    return {"html": html, "records": records[:100]}
+    if wanted_cities:
+        # JSON list APIs often return many cities in one response.  Preserve
+        # target-city records before applying the catalog budget; otherwise a
+        # Shanghai job on item 14 disappears when max_records is 10.
+        records.sort(
+            key=lambda record: any(
+                city.lower() in str(record.get("text") or "").lower() for city in wanted_cities
+            ),
+            reverse=True,
+        )
+    return {"html": html, "records": records[:max_records]}
 
 
 def main() -> None:
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: career_browser_worker URL OUTPUT_JSON")
-    result = asyncio.run(render(sys.argv[1]))
+    if len(sys.argv) not in {3, 4, 5}:
+        raise SystemExit("usage: career_browser_worker URL OUTPUT_JSON [KEYWORDS_JSON] [OPTIONS_JSON]")
+    keywords = json.loads(sys.argv[3]) if len(sys.argv) == 4 else []
+    if len(sys.argv) == 5:
+        keywords = json.loads(sys.argv[3])
+    options = json.loads(sys.argv[4]) if len(sys.argv) == 5 else {}
+    result = asyncio.run(render(sys.argv[1], keywords, options))
     Path(sys.argv[2]).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
 
 

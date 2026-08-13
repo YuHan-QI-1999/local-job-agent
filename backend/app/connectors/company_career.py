@@ -11,6 +11,7 @@ import time
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from html import unescape
 
@@ -51,6 +52,11 @@ GENERIC_LINK_TITLES = {
     "查看详情", "了解更多", "立即申请", "申请职位", "详情", "more", "learn more", "apply", "apply now",
 }
 
+# A full search run can process several companies concurrently, but each
+# rendered career site starts its own browser process. Keeping this pool small
+# prevents four dynamic sites from exhausting the machine at the same time.
+_BROWSER_RENDER_SLOTS = threading.BoundedSemaphore(2)
+
 
 class CompanyCareerConnector(SourceConnector):
     name = "company_career"
@@ -63,7 +69,15 @@ class CompanyCareerConnector(SourceConnector):
         max_results = int(query.filters.get("max_results", max_pages))
         max_depth = int(query.filters.get("max_depth", 2))
         rate_limit_seconds = max(0.2, float(query.filters.get("rate_limit_seconds", 1.0)))
-        keywords = normalize_keywords([query.keyword, *query.filters.get("keywords", [])])
+        roles = [str(value).strip() for value in query.filters.get("roles", []) if str(value).strip()]
+        collection_keywords = [
+            str(value).strip() for value in query.filters.get("collection_keywords", []) if str(value).strip()
+        ]
+        requested = collection_keywords or roles or [
+            str(value).strip() for value in query.filters.get("keywords", []) if str(value).strip()
+        ]
+        keywords = normalize_keywords(requested or [query.keyword])
+        start_urls = preferred_search_urls(start_urls, keywords, query.filters.get("candidate_types", []))
         results: list[SearchResult] = []
         seen: set[str] = set()
         for start_url in start_urls:
@@ -79,10 +93,15 @@ class CompanyCareerConnector(SourceConnector):
                 page_url, depth = queue.pop(0)
                 if page_url in crawled or not allowed_company_url(start_url, page_url):
                     continue
+                rendered_once = False
                 try:
                     html = self.fetch_html(page_url)
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
-                    html, dynamic_records = self.fetch_rendered_page(page_url)
+                    html, dynamic_records = self.fetch_rendered_page(
+                        page_url, keywords, max_records=max_results,
+                        cities=query.filters.get("cities", []),
+                    )
+                    rendered_once = True
                     if not html:
                         raise
                 else:
@@ -101,23 +120,39 @@ class CompanyCareerConnector(SourceConnector):
                     and looks_like_career_navigation(link.url, link.title)
                     for link in static_candidates
                 )
-                if not has_job_candidate and (
-                    _looks_like_dynamic_app(html)
-                    or _looks_like_listing_url(page_url)
-                    or not has_career_navigation
+                if not rendered_once and (
+                    _looks_like_listing_url(page_url)
+                    or (not has_job_candidate and (_looks_like_dynamic_app(html) or not has_career_navigation))
                 ):
-                    rendered_html, dynamic_records = self.fetch_rendered_page(page_url)
+                    rendered_html, dynamic_records = self.fetch_rendered_page(
+                        page_url, keywords, max_records=max_results,
+                        cities=query.filters.get("cities", []),
+                    )
                     html = rendered_html or html
+                dynamic_records = enrich_dynamic_records_from_html(html, dynamic_records)
+                dynamic_records.sort(
+                    key=lambda record: dynamic_record_fit_score(
+                        record, roles or keywords, query.city or query.filters.get("city"),
+                        query.filters.get("cities", []), query.filters.get("candidate_types", []),
+                    ),
+                    reverse=True,
+                )
                 crawled.add(page_url)
                 for record in dynamic_records:
                     if len(results) >= max_results:
                         return results
                     if not dynamic_record_matches(record, keywords):
                         continue
+                    if not dynamic_record_in_scope(
+                        record, query.filters.get("cities", []), query.filters.get("candidate_types", []), roles,
+                    ):
+                        continue
                     source_page = str(record.get("page_url") or page_url)
                     if not allowed_company_url(start_url, source_page):
                         continue
-                    record_url = dynamic_record_url(source_page, record["job_id"])
+                    record_url = dynamic_record_url(source_page, record["job_id"], record.get("detail_url"))
+                    if not record_url:
+                        continue
                     if record_url in seen:
                         continue
                     seen.add(record_url)
@@ -185,7 +220,22 @@ class CompanyCareerConnector(SourceConnector):
         except ValueError:
             pass
 
-        rendered = self.fetch_rendered_html(ref.url)
+        rendered, rendered_records = self.fetch_rendered_page(ref.url)
+        expected_id = next((part for part in reversed(urllib.parse.urlparse(ref.url).path.split("/")) if part), "")
+        for record in rendered_records:
+            if expected_id and str(record.get("job_id") or "") != expected_id:
+                continue
+            record_text = str(record.get("text") or "")
+            if not has_verifiable_job_content(record_text):
+                continue
+            record_result = RawFetchResult(
+                title=str(record.get("title") or ref.title), text=record_text,
+                source_url=ref.url, source_type=self.source_type, item_type="job_post",
+                metadata={"connector": self.name, "rendered_browser": True, "dynamic_json": True},
+                raw_content=json.dumps(record, ensure_ascii=False), raw_content_type="application/json",
+            )
+            validate_job_detail(record_result, ref)
+            return record_result
         rendered_text = html_to_text(rendered) if rendered else ""
         rendered_result = RawFetchResult(
             title=ref.title or guess_title(rendered) or result.title, text=rendered_text,
@@ -202,8 +252,47 @@ class CompanyCareerConnector(SourceConnector):
         keyword = keywords[0] if keywords else query.keyword.strip()
         # A few intent-bearing role queries are enough; skills belong in ranking,
         # not in expensive full-site searches.
-        roles = (_dedupe_text([*query.filters.get("roles", []), keyword]) or [keyword])[:4]
-        candidate_limit = max(30, max_results * 8)
+        target_roles = _dedupe_text([*query.filters.get("roles", []), keyword]) or [keyword]
+        collection_roles = _dedupe_text(query.filters.get("collection_keywords", []))
+        roles = (collection_roles or target_roles)[:4]
+        rank_roles = target_roles[:8]
+        candidate_limit = min(200, max(100, max_results * 2))
+        if host == "join.qq.com":
+            results: list[SearchResult] = []
+            seen: set[str] = set()
+            for role in roles:
+                payload = self.request_json(
+                    "https://join.qq.com/api/v1/position/searchPosition",
+                    method="POST",
+                    body={
+                        "projectId": None, "keyword": role, "bgList": [], "workCountryType": 1,
+                        "workCityList": [], "recruitCityList": [], "positionFidList": [],
+                        "pageIndex": 1, "pageSize": min(1000, candidate_limit),
+                    },
+                    headers={"Origin": "https://join.qq.com", "Referer": "https://join.qq.com/"},
+                )
+                posts = (payload.get("data") or {}).get("positionList") or []
+                for item in posts:
+                    post_id = str(item.get("postId") or "")
+                    title = str(item.get("positionTitle") or "")
+                    if not post_id or post_id in seen or not _title_matches_keyword(title, role):
+                        continue
+                    seen.add(post_id)
+                    candidate_label = str(item.get("recruitLabelName") or item.get("projectName") or "校园招聘")
+                    results.append(SearchResult(
+                        title=title or "腾讯校园招聘岗位",
+                        url=(f"https://join.qq.com/jobdesc.html?postId={post_id}&recruitType="
+                             f"{urllib.parse.quote(candidate_label, safe='')}"),
+                        source_type=self.source_type,
+                        snippet=" ".join(str(item.get(key) or "") for key in (
+                            "workCities", "projectName", "recruitLabelName", "bgs",
+                        )),
+                        metadata={"official_api": "tencent_campus", "company": "腾讯"},
+                    ))
+            return _rank_official_results(
+                results, rank_roles, max_results,
+                cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
+            )
         if host == "careers.tencent.com":
             results: list[SearchResult] = []
             seen: set[str] = set()
@@ -229,7 +318,10 @@ class CompanyCareerConnector(SourceConnector):
                         snippet=" ".join(str(item.get(key) or "") for key in ("Responsibility", "Requirement")),
                         metadata={"official_api": "tencent", "company": "腾讯"},
                     ))
-            return _rank_official_results(results, roles, max_results)
+            return _rank_official_results(
+                results, rank_roles, max_results,
+                cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
+            )
         if host == "zhaopin.meituan.com":
             results = []
             seen = set()
@@ -250,10 +342,17 @@ class CompanyCareerConnector(SourceConnector):
                         title=title or "美团招聘岗位",
                         url=f"https://zhaopin.meituan.com/web/position/detail?jobUnionId={job_id}",
                         source_type=self.source_type,
-                        snippet=" ".join(str(item.get(key) or "") for key in ("jobDuty", "jobRequirement")),
+                        snippet=" ".join([
+                            *[str(city.get("name") or "") for city in item.get("cityList") or []],
+                            str(item.get("name") or ""), str(item.get("jobDuty") or ""),
+                            str(item.get("jobRequirement") or ""),
+                        ]),
                         metadata={"official_api": "meituan", "company": "美团"},
                     ))
-            return _rank_official_results(results, roles, max_results)
+            return _rank_official_results(
+                results, rank_roles, max_results,
+                cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
+            )
         if host == "talent.baidu.com":
             results: list[SearchResult] = []
             seen: set[str] = set()
@@ -277,7 +376,164 @@ class CompanyCareerConnector(SourceConnector):
                             snippet=" ".join(str(item.get(key) or "") for key in ("workContent", "serviceCondition")),
                             metadata={"official_api": "baidu", "company": "百度"},
                         ))
-            return _rank_official_results(results, roles, max_results)
+            return _rank_official_results(
+                results, rank_roles, max_results,
+                cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
+            )
+        if host == "talent.didiglobal.com":
+            results = []
+            seen = set()
+            for role in roles:
+                params = urllib.parse.urlencode({"jobName": role, "pageNum": 1, "pageSize": candidate_limit})
+                payload = self.request_json(
+                    f"https://talent.didiglobal.com/recruit-portal-service/api/job/front/list?{params}"
+                )
+                posts = (payload.get("data") or {}).get("items") or []
+                for item in posts:
+                    job_id = str(item.get("jdId") or "")
+                    title = str(item.get("jobName") or "")
+                    if not job_id or job_id in seen or not _title_matches_keyword(title, role):
+                        continue
+                    seen.add(job_id)
+                    results.append(SearchResult(
+                        title=title or "滴滴招聘岗位",
+                        url=f"https://talent.didiglobal.com/social/p/{job_id}",
+                        source_type=self.source_type,
+                        snippet=" ".join(str(item.get(key) or "") for key in ("deptName", "jobTypeName", "workArea")),
+                        metadata={"official_api": "didi", "company": "滴滴"},
+                    ))
+            return _rank_official_results(
+                results, rank_roles, max_results,
+                cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
+            )
+        if host == "talent.antgroup.com":
+            results = []
+            seen = set()
+            wanted_types = " ".join(str(value) for value in query.filters.get("candidate_types", []))
+            student_search = any(token in wanted_types for token in ("校招", "应届", "实习")) and "社招" not in wanted_types
+            # The campus endpoint requires a short-lived public-page ctoken.
+            # Let the renderer establish that session and capture the same JSON
+            # response instead of treating a tokenless 503 as an empty catalog.
+            if student_search:
+                return None
+            for role in roles:
+                if student_search:
+                    payload = self.request_json(
+                        "https://hrcareersweb.antgroup.com/api/campus/position/search",
+                        method="POST",
+                        body={
+                            "key": role, "regions": "", "subCategories": "", "bgCode": "",
+                            "pageIndex": 1, "pageSize": candidate_limit, "recruitType": [], "batchIds": [],
+                            "channel": "campus_group_official_site", "language": "zh",
+                        },
+                        headers={"Origin": "https://talent.antgroup.com", "Referer": "https://talent.antgroup.com/campus-full-list"},
+                    )
+                else:
+                    payload = self.request_json(
+                        "https://hrcareersweb.antgroup.com/api/social/position/search",
+                        method="POST",
+                        body={
+                            "key": role, "regions": "", "categories": "", "subCategories": "",
+                            "bgCode": "", "socialQrCode": "", "pageIndex": 1,
+                            "pageSize": candidate_limit, "channel": "group_official_site", "language": "zh",
+                        },
+                        headers={"Origin": "https://talent.antgroup.com", "Referer": "https://talent.antgroup.com/"},
+                    )
+                posts = payload.get("content") or []
+                for item in posts:
+                    job_id = str(item.get("id") or "")
+                    title = str(item.get("name") or "")
+                    if not job_id or job_id in seen or not _title_matches_keyword(title, role):
+                        continue
+                    seen.add(job_id)
+                    locations = " ".join(str(value) for value in item.get("workLocations") or [])
+                    candidate_label = "实习" if "实习" in title else ("校园招聘" if student_search else "社会招聘")
+                    results.append(SearchResult(
+                        title=title or "蚂蚁集团招聘岗位",
+                        url=(f"https://talent.antgroup.com/campus-position?positionId={job_id}" if student_search
+                             else f"https://talent.antgroup.com/off-campus-position?positionId={job_id}"),
+                        source_type=self.source_type,
+                        snippet=" ".join([
+                            locations, candidate_label,
+                            *[str(item.get(key) or "") for key in ("description", "requirement")],
+                        ]),
+                        metadata={"official_api": "antgroup_campus" if student_search else "antgroup", "company": "蚂蚁集团"},
+                    ))
+            return _rank_official_results(
+                results, rank_roles, max_results,
+                cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
+            )
+        if host == "career.vivo.com":
+            results = []
+            seen = set()
+            for role in roles:
+                payload = self.request_json(
+                    "https://career.vivo.com/api/social/webSite/portal/page",
+                    method="POST",
+                    body={
+                        "city_code_list": [], "company_id": 1, "group_id": 1, "user_id": None,
+                        "job_category_id_list": [], "keyword": role, "max_results": candidate_limit,
+                        "page": 1, "yoe_list": [], "loading": True,
+                    },
+                    headers={"Origin": "https://career.vivo.com", "Referer": "https://career.vivo.com/jobs"},
+                )
+                for item in payload.get("data") or []:
+                    job_id = str(item.get("job_id") or "")
+                    title = str(item.get("job_title") or "")
+                    if not job_id or job_id in seen or not _title_matches_keyword(title, role):
+                        continue
+                    seen.add(job_id)
+                    results.append(SearchResult(
+                        title=title or "vivo招聘岗位",
+                        url=f"https://career.vivo.com/job-detail?_irjid={urllib.parse.quote(job_id, safe='')}",
+                        source_type=self.source_type,
+                        snippet=str(item.get("job_desc") or ""),
+                        metadata={"official_api": "vivo", "company": "vivo"},
+                    ))
+            return _rank_official_results(
+                results, rank_roles, max_results,
+                cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
+            )
+        if host == "join.yuewen.com":
+            results = []
+            seen = set()
+            candidate_types = " ".join(str(value) for value in query.filters.get("candidate_types", []))
+            recruit_types = [1]
+            if any(token in candidate_types for token in ("校招", "应届")):
+                recruit_types.append(2)
+            if "实习" in candidate_types:
+                recruit_types.append(3)
+            for recruit_type in recruit_types:
+                payload = self.request_json(
+                    "https://joinapi.yuewen.com/getJobList",
+                    method="POST",
+                    body={
+                        "workLocation": [], "jobCategory": [], "jobTitle": "",
+                        "recruitType": str(recruit_type),
+                    },
+                    headers={"Origin": "https://join.yuewen.com", "Referer": start_url},
+                )
+                for item in payload.get("data") or []:
+                    title = str(item.get("jobTitle") or "")
+                    apply_url = str(item.get("applyUrl") or "").replace("http://", "https://", 1)
+                    job_id = (urllib.parse.parse_qs(urllib.parse.urlparse(apply_url).query).get("jobAdId") or [""])[0]
+                    if not job_id or job_id in seen or not any(_title_matches_keyword(title, role) for role in roles):
+                        continue
+                    seen.add(job_id)
+                    results.append(SearchResult(
+                        title=title or "阅文集团招聘岗位", url=apply_url,
+                        source_type=self.source_type,
+                        snippet=" ".join([
+                            str(item.get("workLocationName") or ""),
+                            *[str(value) for value in item.get("duty") or []],
+                            *[str(value) for value in item.get("require") or []],
+                        ]),
+                        metadata={"official_api": "yuewen", "company": "阅文集团", "job_id": job_id},
+                    ))
+            return _rank_official_results(
+                results, rank_roles, max_results,
+                cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
+            )
         return None
 
     def fetch_official_api(self, url: str) -> RawFetchResult | None:
@@ -296,6 +552,22 @@ class CompanyCareerConnector(SourceConnector):
                 city=str(data.get("LocationName") or ""), experience=str(data.get("RequireWorkYearsName") or ""),
                 duty=str(data.get("Responsibility") or ""), requirement=str(data.get("Requirement") or ""),
                 source_url=url, metadata={"official_api": "tencent", "post_id": post_id},
+            )
+        if host == "join.qq.com" and params.get("postId"):
+            post_id = params["postId"][0]
+            candidate_type = (params.get("recruitType") or ["校园招聘"])[0]
+            payload = self.request_json(
+                f"https://join.qq.com/api/v1/jobDetails/getJobDetailsByPostId?postId={urllib.parse.quote(post_id, safe='')}"
+            )
+            data = payload.get("data") or {}
+            if not data:
+                return None
+            cities = "、".join(str(value) for value in data.get("workCityList") or [] if value)
+            return _official_job_fetch_result(
+                company="腾讯", title=str(data.get("title") or "腾讯校园招聘岗位"), city=cities,
+                experience="", duty=str(data.get("desc") or ""), requirement=str(data.get("request") or ""),
+                source_url=url, metadata={"official_api": "tencent_campus", "post_id": post_id},
+                candidate_type=candidate_type,
             )
         if host == "zhaopin.meituan.com" and params.get("jobUnionId"):
             job_id = params["jobUnionId"][0]
@@ -323,6 +595,94 @@ class CompanyCareerConnector(SourceConnector):
                 duty=str(data.get("workContent") or ""), requirement=str(data.get("serviceCondition") or ""),
                 source_url=url, metadata={"official_api": "baidu", "post_id": str(data.get("postId") or "")},
             )
+        if host == "talent.didiglobal.com" and re.search(r"/social/p/(\d+)", parsed.path):
+            job_id = re.search(r"/social/p/(\d+)", parsed.path).group(1)
+            payload = self.request_json(
+                f"https://talent.didiglobal.com/recruit-portal-service/api/job/front/view/{job_id}"
+            )
+            data = payload.get("data") or {}
+            if not data:
+                return None
+            return _official_job_fetch_result(
+                company="滴滴", title=str(data.get("jobName") or "滴滴招聘岗位"),
+                city=str(data.get("workArea") or ""), experience="",
+                duty=str(data.get("jobDesc") or ""), requirement=str(data.get("qualification") or ""),
+                source_url=url, metadata={"official_api": "didi", "job_id": job_id},
+            )
+        if host == "talent.antgroup.com" and params.get("positionId") and params["positionId"][0].isdigit():
+            job_id = params["positionId"][0]
+            campus = parsed.path == "/campus-position"
+            if campus:
+                # Campus list records already contain the full JD and location.
+                # A direct detail call lacks the page's short-lived ctoken;
+                # returning None allows the verified inline listing to be used.
+                return None
+            payload = self.request_json(
+                ("https://hrcareersweb.antgroup.com/api/campus/position/detail" if campus
+                 else "https://hrcareersweb.antgroup.com/api/social/position/detail"),
+                method="POST",
+                body={
+                    "channel": "campus_group_official_site" if campus else "group_official_site",
+                    "language": "zh", "id": int(job_id),
+                },
+                headers={"Origin": "https://talent.antgroup.com", "Referer": url},
+            )
+            data = payload.get("content") or {}
+            if not data:
+                return None
+            cities = "、".join(str(item) for item in data.get("workLocations", []) if item)
+            experience = data.get("experience") or {}
+            experience_text = str(experience.get("from") or "") if isinstance(experience, dict) else str(experience)
+            return _official_job_fetch_result(
+                company="蚂蚁集团", title=str(data.get("name") or "蚂蚁集团招聘岗位"),
+                city=cities, experience=experience_text,
+                duty=str(data.get("description") or ""), requirement=str(data.get("requirement") or ""),
+                source_url=url, metadata={"official_api": "antgroup_campus" if campus else "antgroup", "job_id": job_id},
+                candidate_type=("实习" if "实习" in str(data.get("name") or "") else "校园招聘") if campus else "社会招聘",
+            )
+        if host == "career.vivo.com" and params.get("_irjid"):
+            job_id = params["_irjid"][0]
+            payload = self.request_json(
+                "https://career.vivo.com/api/social/webSite/portal/job/detail",
+                method="POST", body={"job_id": job_id},
+                headers={"Origin": "https://career.vivo.com", "Referer": url},
+            )
+            data = payload.get("data") or {}
+            if not data:
+                return None
+            duty, requirement = _split_vivo_job_desc(str(data.get("job_desc") or ""))
+            cities = "、".join(
+                str(item.get("city") or item.get("location") or "")
+                for item in data.get("job_location_list", []) if item.get("city") or item.get("location")
+            )
+            yoe_min = data.get("yoe_min")
+            return _official_job_fetch_result(
+                company="vivo", title=str(data.get("job_title") or "vivo招聘岗位"),
+                city=cities, experience=(f"{yoe_min}年以上" if isinstance(yoe_min, int) and yoe_min >= 0 else ""),
+                duty=duty, requirement=requirement, source_url=url,
+                metadata={"official_api": "vivo", "job_id": job_id},
+            )
+        if host == "yuewen.zhiye.com" and params.get("jobAdId"):
+            job_id = params["jobAdId"][0]
+            payload = self.request_json(
+                "https://joinapi.yuewen.com/getJobList",
+                method="POST",
+                body={"workLocation": [], "jobCategory": [], "jobTitle": "", "recruitType": "1"},
+                headers={"Origin": "https://join.yuewen.com", "Referer": "https://join.yuewen.com/social"},
+            )
+            for item in payload.get("data") or []:
+                item_url = str(item.get("applyUrl") or "")
+                item_id = (urllib.parse.parse_qs(urllib.parse.urlparse(item_url).query).get("jobAdId") or [""])[0]
+                if item_id != job_id:
+                    continue
+                return _official_job_fetch_result(
+                    company="阅文集团", title=str(item.get("jobTitle") or "阅文集团招聘岗位"),
+                    city=str(item.get("workLocationName") or ""), experience="",
+                    duty="\n".join(str(value) for value in item.get("duty") or []),
+                    requirement="\n".join(str(value) for value in item.get("require") or []),
+                    source_url=url, metadata={"official_api": "yuewen", "job_id": job_id},
+                )
+            return None
         return None
 
     def request_json(
@@ -335,7 +695,7 @@ class CompanyCareerConnector(SourceConnector):
             headers={"User-Agent": "Mozilla/5.0 LocalJobAgent/0.1", "Content-Type": "application/json", **(headers or {})},
             method=method,
         )
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with urllib.request.urlopen(request, timeout=12) as response:
             validate_public_http_url(response.geturl() if hasattr(response, "geturl") else url)
             return json.loads(read_bounded(response).decode("utf-8"))
 
@@ -359,22 +719,31 @@ class CompanyCareerConnector(SourceConnector):
         """Render a public JS career page when its initial HTML has no job links."""
         return self.fetch_rendered_page(url)[0]
 
-    def fetch_rendered_page(self, url: str) -> tuple[str, list[dict]]:
+    def fetch_rendered_page(
+        self, url: str, keywords: list[str] | None = None, *, max_records: int = 100,
+        cities: list[str] | None = None,
+    ) -> tuple[str, list[dict]]:
         """Render a page and capture job records returned by its public JSON APIs."""
         validate_public_http_url(url)
-        with tempfile.TemporaryDirectory(prefix="local-job-agent-career-") as output_dir:
-            output_path = Path(output_dir) / "result.json"
-            try:
-                completed = subprocess.run(
-                    [sys.executable, "-m", "app.connectors.career_browser_worker", url, str(output_path)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=65, check=False,
-                )
-                if completed.returncode == 0 and output_path.exists():
-                    payload = json.loads(output_path.read_text(encoding="utf-8"))
-                    return str(payload.get("html") or ""), list(payload.get("records") or [])
-            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-                pass
-        return self._fetch_rendered_html_chrome(url), []
+        with _BROWSER_RENDER_SLOTS:
+            with tempfile.TemporaryDirectory(prefix="local-job-agent-career-") as output_dir:
+                output_path = Path(output_dir) / "result.json"
+                try:
+                    completed = subprocess.run(
+                        [sys.executable, "-m", "app.connectors.career_browser_worker", url, str(output_path),
+                         json.dumps((keywords or [])[:8], ensure_ascii=False),
+                         json.dumps({"max_records": min(200, max(1, max_records)), "cities": cities or []}, ensure_ascii=False)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False,
+                    )
+                    if completed.returncode == 0 and output_path.exists():
+                        payload = json.loads(output_path.read_text(encoding="utf-8"))
+                        return str(payload.get("html") or ""), list(payload.get("records") or [])
+                except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                    pass
+        # The renderer is a declared runtime dependency. Retrying the same URL
+        # in a second Chrome process used to turn one failure into another
+        # 65-second wait and made a full company run appear hung.
+        return "", []
 
     def _fetch_rendered_html_chrome(self, url: str) -> str:
         """Dependency-free DOM fallback when Playwright is unavailable."""
@@ -436,6 +805,8 @@ def extract_links(base_url: str, html: str) -> list[LinkCandidate]:
         if parsed.scheme not in {"http", "https"}:
             return
         title = normalize_space(unescape(strip_tags(body))) or normalize_space(unescape(fallback_title)) or url
+        if len(title) > 120:
+            title = _job_title_from_card(title)
         normalized_url = remove_fragment(url)
         if normalized_url not in seen:
             seen.add(normalized_url)
@@ -509,21 +880,33 @@ _DYNAMIC_TITLE_KEYS = (
 _DYNAMIC_ID_KEYS = ("id", "jobId", "job_id", "positionId", "position_id", "postId", "post_id", "jobUnionId", "code")
 _DYNAMIC_DUTY_KEYS = (
     "description", "jobDescription", "job_description", "jobDesc", "job_desc", "jobDuty", "job_duty",
-    "duty", "responsibility", "responsibilities", "workContent", "work_content",
+    "positionDescription", "position_description", "duty", "responsibility", "responsibilities",
+    "workContent", "work_content",
 )
 _DYNAMIC_REQUIREMENT_KEYS = (
     "requirement", "requirements", "jobRequirement", "job_requirement", "jobRequire", "job_require",
     "qualification", "qualifications", "serviceCondition", "service_condition", "workRequire",
-    "work_require", "condition",
+    "work_require", "condition", "positionDemand", "position_demand", "Require",
 )
 _DYNAMIC_LOCATION_KEYS = (
     "location", "city", "workPlace", "work_place", "workplace", "workPlaceList", "work_place_list",
     "workPlaceNameList", "work_place_name_list", "job_location_list", "workCityName", "work_city_name",
-    "workCityNameList", "work_city_name_list",
+    "workCityNameList", "work_city_name_list", "workLocation", "work_location", "workLocations",
+    "work_locations", "workLocationDicts", "work_location_dicts", "workCity", "work_city",
+    "cityInfo", "city_info", "currentLocation", "current_location", "LocNames", "loc_names",
+)
+_DYNAMIC_CANDIDATE_KEYS = (
+    "recruitTypeName", "recruit_type_name", "recruitLabelName", "recruit_label_name",
+    "projectName", "project_name", "positionTypeName", "position_type_name",
+    "recruitType", "recruit_type", "jobType", "job_type", "Category", "category",
+)
+_DYNAMIC_URL_KEYS = (
+    "detailUrl", "detail_url", "jobUrl", "job_url", "positionUrl", "position_url",
+    "applyUrl", "apply_url", "url", "href", "link",
 )
 
 
-def extract_dynamic_job_records(payload, base_url: str) -> list[dict]:
+def extract_dynamic_job_records(payload, base_url: str, *, allow_listing: bool = False) -> list[dict]:
     """Recognize job-shaped objects in public SPA JSON without site-specific rules."""
     records: list[dict] = []
     seen: set[tuple[str, str]] = set()
@@ -535,11 +918,13 @@ def extract_dynamic_job_records(payload, base_url: str) -> list[dict]:
         job_id = _first_dynamic_text(item, _DYNAMIC_ID_KEYS)
         duty = _first_dynamic_text(item, _DYNAMIC_DUTY_KEYS)
         requirement = _first_dynamic_text(item, _DYNAMIC_REQUIREMENT_KEYS)
-        location = _first_dynamic_text(item, _DYNAMIC_LOCATION_KEYS)
+        location = normalize_job_location(_first_dynamic_text(item, _DYNAMIC_LOCATION_KEYS))
+        candidate_type = _dynamic_candidate_type(item, base_url, title)
+        detail_url = _first_dynamic_text(item, _DYNAMIC_URL_KEYS)
         if not title or not job_id or len(title) > 180:
             continue
         detail = normalize_space(f"{duty} {requirement}")
-        if len(detail) < 60:
+        if len(detail) < 60 and not allow_listing:
             continue
         key = (job_id, title)
         if key in seen:
@@ -547,10 +932,111 @@ def extract_dynamic_job_records(payload, base_url: str) -> list[dict]:
         seen.add(key)
         text = "\n".join(part for part in (
             title, f"职位 ID：{job_id}", f"工作地点：{location}" if location else "",
-            "岗位职责：", duty, "任职要求：", requirement,
+            f"招聘类型：{candidate_type}" if candidate_type else "",
+            "岗位职责：" if duty else "", duty, "任职要求：" if requirement else "", requirement,
         ) if part)
-        records.append({"job_id": job_id[:160], "title": title, "text": text[:20_000], "page_url": base_url})
+        records.append({
+            "job_id": job_id[:160], "title": title, "text": text[:20_000], "page_url": base_url,
+            "detail_url": urllib.parse.urljoin(base_url, detail_url) if detail_url else None,
+        })
     return records
+
+
+def enrich_dynamic_records_from_html(html: str, records: list[dict]) -> list[dict]:
+    """Add card-only location/type fields to API records before result capping.
+
+    Some public APIs return the JD and id while the rendered card contains its
+    city and internship/campus label.  Joining them by the genuine job id keeps
+    selection accurate without inventing a detail URL.
+    """
+    if not html or not records:
+        return records
+    card_facts: dict[str, tuple[str, str]] = {}
+    for match in re.finditer(r"(?is)<a\b(?P<attrs>[^>]*)>(?P<body>.*?)</a>", html):
+        attrs = match.group("attrs")
+        id_match = re.search(r"\bdata-id=[\"']([^\"']+)[\"']", attrs, re.I)
+        if not id_match:
+            id_match = re.search(r"/(?:position|positions)/([^/\"'?]+)/detail", attrs, re.I)
+        if not id_match:
+            continue
+        subtitle = re.search(
+            r"(?is)<div\b[^>]*class=[\"'][^\"']*(?:subTitle|subtitle)[^\"']*[\"'][^>]*>(.*?)</div>",
+            match.group("body"),
+        )
+        if not subtitle:
+            continue
+        values = [normalize_space(unescape(strip_tags(value))) for value in re.findall(
+            r"(?is)<span\b[^>]*>(.*?)</span>", subtitle.group(1)
+        )]
+        values = [value for value in values if value]
+        card_facts[id_match.group(1)] = (values[0] if values else "", values[1] if len(values) > 1 else "")
+    enriched: list[dict] = []
+    for record in records:
+        copy = dict(record)
+        location, candidate_type = card_facts.get(str(record.get("job_id") or ""), ("", ""))
+        additions = []
+        if location and "工作地点：" not in str(copy.get("text") or ""):
+            additions.append(f"工作地点：{location}")
+        if candidate_type and candidate_type not in str(copy.get("text") or ""):
+            additions.append(f"招聘类型：{candidate_type}")
+        if additions:
+            copy["text"] = "\n".join([str(copy.get("text") or ""), *additions])[:20_000]
+        enriched.append(copy)
+    return enriched
+
+
+def dynamic_record_fit_score(
+    record: dict, roles: list[str], city: str | None = None,
+    cities: list[str] | None = None, candidate_types: list[str] | None = None,
+) -> int:
+    text = normalize_space(f"{record.get('title', '')} {record.get('text', '')}").lower()
+    wanted_cities = [str(value).strip() for value in [*(cities or []), city or ""] if str(value).strip()]
+    wanted_types = " ".join(str(value) for value in candidate_types or [])
+    score = 0
+    if any(_title_matches_keyword(str(record.get("title") or ""), role) for role in roles):
+        score += 40
+    if wanted_cities:
+        if any(value.lower() in text for value in wanted_cities):
+            score += 80
+        elif "工作地点：" in text:
+            score -= 40
+    if "实习" in wanted_types and ("实习" in text or "intern" in text):
+        score += 60
+    if any(token in wanted_types for token in ("校招", "应届")) and any(
+        token in text for token in ("校招", "应届", "校园招聘", "届毕业")
+    ):
+        score += 45
+    if any(token in wanted_types for token in ("校招", "应届", "实习")) and any(
+        token in text for token in ("社会招聘", "社招", "experienced")
+    ):
+        score -= 70
+    return score
+
+
+def dynamic_record_in_scope(
+    record: dict, cities: list[str] | None = None, candidate_types: list[str] | None = None,
+    target_roles: list[str] | None = None,
+) -> bool:
+    """Apply only explicit acquisition filters; unknown fields remain collectable."""
+    text = normalize_space(f"{record.get('text', '')} {record.get('page_url', '')}").lower()
+    if _is_technical_direction(target_roles or []) and _is_non_technical_title(str(record.get("title") or "")):
+        return False
+    wanted_cities = [str(value).strip().lower() for value in cities or [] if str(value).strip()]
+    location_match = re.search(r"工作地点[：:]\s*([^\n]+)", str(record.get("text") or ""))
+    if wanted_cities and location_match:
+        location = location_match.group(1).lower()
+        if not any(city in location for city in wanted_cities):
+            return False
+    wanted_types = " ".join(str(value) for value in candidate_types or [])
+    student_only = any(token in wanted_types for token in ("校招", "应届", "实习")) and "社招" not in wanted_types
+    if student_only:
+        student_signal = any(token in text for token in ("实习", "校招", "应届", "校园招聘", "/campus/", "届毕业"))
+        social_signal = any(token in text for token in (
+            "社会招聘", "社招", "/experienced/", "/social/", "/off-campus",
+        ))
+        if social_signal and not student_signal:
+            return False
+    return True
 
 
 def _first_dynamic_text(item: dict, names: tuple[str, ...]) -> str:
@@ -578,16 +1064,135 @@ def _dynamic_value_text(value) -> str:
     return ""
 
 
-def dynamic_record_url(page_url: str, job_id: str) -> str:
+_ENGLISH_CITY_ALIASES = {
+    "peking": "北京", "beijing": "北京", "shanghai": "上海", "shenzhen": "深圳",
+    "guangzhou": "广州", "hangzhou": "杭州", "chengdu": "成都", "nanjing": "南京",
+    "wuhan": "武汉", "xian": "西安", "xi'an": "西安", "suzhou": "苏州",
+}
+
+
+def normalize_job_location(value: str) -> str:
+    """Keep the official value while making common English city values filterable in Chinese."""
+    normalized = normalize_space(value)
+    if not normalized:
+        return ""
+    additions = [city for alias, city in _ENGLISH_CITY_ALIASES.items()
+                 if re.search(rf"(?i)(?<![a-z]){re.escape(alias)}(?![a-z])", normalized) and city not in normalized]
+    return "、".join([normalized, *dict.fromkeys(additions)])
+
+
+def _dynamic_candidate_type(item: dict, base_url: str, title: str) -> str:
+    value = _first_dynamic_text(item, _DYNAMIC_CANDIDATE_KEYS)
+    text = normalize_space(f"{title} {value} {base_url}").lower()
+    if "实习" in text or "intern" in text or "type=0" in text:
+        return "实习"
+    if any(token in text for token in ("校园招聘", "校招", "应届", "graduate", "/campus/", "type=3")):
+        return "校园招聘"
+    if any(token in text for token in ("社会招聘", "社招", "social", "experienced")):
+        return "社会招聘"
+    return value if value and not value.isdigit() else ""
+
+
+def dynamic_record_url(page_url: str, job_id: str, detail_url: str | None = None) -> str | None:
+    """Return a genuine company URL; never expose a synthetic fragment as a detail link."""
+    if detail_url:
+        candidate = urllib.parse.urljoin(page_url, detail_url)
+        if allowed_company_url(page_url, candidate):
+            return candidate
     parsed = urllib.parse.urlparse(page_url)
-    fragment = f"official-job-{urllib.parse.quote(str(job_id), safe='')}"
-    return urllib.parse.urlunparse(parsed._replace(fragment=fragment))
+    host = (parsed.hostname or "").lower()
+    encoded_id = urllib.parse.quote(str(job_id), safe="")
+    if host == "jobs.bytedance.com":
+        channel = "campus" if parsed.path.startswith("/campus/") else "experienced"
+        return f"https://jobs.bytedance.com/{channel}/position/{encoded_id}/detail"
+    if host == "hr.xiaomi.com":
+        return f"https://hr.xiaomi.com/job/view/{encoded_id}"
+    if host == "xiaomi.jobs.f.mioffice.cn":
+        channel = "internship" if parsed.path.startswith("/internship") else "campus"
+        return f"https://xiaomi.jobs.f.mioffice.cn/{channel}/position/{encoded_id}/detail"
+    if host == "zhaopin.kuaishou.cn":
+        return f"https://zhaopin.kuaishou.cn/recruit/e/#/official/social/job-info/{encoded_id}"
+    if host == "campus.kuaishou.cn":
+        return f"https://campus.kuaishou.cn/recruit/campus/e/#/campus/job-info/{encoded_id}"
+    if host == "jobs.bilibili.com":
+        channel = "campus" if parsed.path.startswith("/campus") else "social"
+        return f"https://jobs.bilibili.com/{channel}/positions/{encoded_id}"
+    if host == "talent.antgroup.com":
+        channel = "campus-position" if parsed.path.startswith("/campus") else "off-campus-position"
+        return f"https://talent.antgroup.com/{channel}?positionId={encoded_id}"
+    if host == "career.huawei.com":
+        return (
+            "https://career.huawei.com/reccampportal/portal5/"
+            f"social-recruitment-detail.html?dataSource=1&jobId={encoded_id}"
+        )
+    return None
+
+
+def preferred_search_urls(start_urls: list[str], keywords: list[str], candidate_types=None) -> list[str]:
+    """Turn known company landing pages into their public job-list search entry."""
+    keyword = next((value for value in keywords if value.strip()), "")
+    candidate_text = " ".join(str(value) for value in candidate_types or [])
+    student_search = any(token in candidate_text for token in ("校招", "应届", "实习")) and "社招" not in candidate_text
+    resolved: list[str] = []
+    for start_url in start_urls:
+        parsed = urllib.parse.urlparse(start_url)
+        host = (parsed.hostname or "").lower()
+        if host == "careers.tencent.com" and student_search:
+            resolved.append("https://join.qq.com/")
+        elif host == "join.qq.com" and student_search:
+            resolved.append("https://join.qq.com/")
+        elif host == "jobs.bytedance.com" and "/position" not in parsed.path:
+            query = urllib.parse.urlencode({"keywords": keyword}) if keyword else ""
+            channel = "campus" if student_search else "experienced"
+            resolved.append(f"https://jobs.bytedance.com/{channel}/position" + (f"?{query}" if query else ""))
+        elif host == "talent.alibaba.com" and "/position-list" not in parsed.path:
+            query = urllib.parse.urlencode({"search": keyword}) if keyword else ""
+            resolved.append("https://talent.alibaba.com/off-campus/position-list" + (f"?{query}" if query else ""))
+        elif host == "talent.antgroup.com" and student_search:
+            resolved.append("https://talent.antgroup.com/campus-full-list")
+        elif host == "talent.antgroup.com" and parsed.path.rstrip("/") in {"", "/home", "/off-campus-home"}:
+            query = urllib.parse.urlencode({"search": keyword}) if keyword else ""
+            resolved.append("https://talent.antgroup.com/off-campus" + (f"?{query}" if query else ""))
+        elif host == "jobs.bilibili.com" and student_search:
+            types = []
+            if "实习" in candidate_text:
+                types.append("0")
+            if any(token in candidate_text for token in ("校招", "应届")):
+                types.append("3")
+            resolved.extend(f"https://jobs.bilibili.com/campus/positions?type={value}" for value in (types or ["3"]))
+        elif host == "jobs.bilibili.com" and not parsed.path.startswith("/social/positions"):
+            query = urllib.parse.urlencode({"type": keyword}) if keyword else ""
+            resolved.append("https://jobs.bilibili.com/social/positions" + (f"?{query}" if query else ""))
+        elif host == "job.xiaohongshu.com" and not parsed.path.startswith("/social/position"):
+            query = urllib.parse.urlencode({"positionName": keyword}) if keyword else ""
+            resolved.append("https://job.xiaohongshu.com/social/position" + (f"?{query}" if query else ""))
+        elif host in {"zhaopin.kuaishou.cn", "campus.kuaishou.cn"} and student_search:
+            resolved.append("https://campus.kuaishou.cn/recruit/campus/e/#/campus/jobs/")
+        elif host in {"hr.xiaomi.com", "xiaomi.jobs.f.mioffice.cn"} and student_search:
+            if "实习" in candidate_text:
+                resolved.append("https://xiaomi.jobs.f.mioffice.cn/internship/")
+            if any(token in candidate_text for token in ("校招", "应届")):
+                resolved.append("https://xiaomi.jobs.f.mioffice.cn/campus/")
+        elif host == "hr.xiaomi.com" and parsed.path.rstrip("/") == "/job":
+            resolved.append("https://hr.xiaomi.com/website/opportunities.html")
+        elif host in {"career.vivo.com", "hr-campus.vivo.com"} and student_search:
+            resolved.append("https://hr-campus.vivo.com/")
+        else:
+            resolved.append(start_url)
+    return list(dict.fromkeys(resolved))
 
 
 def dynamic_record_matches(record: dict, keywords: list[str]) -> bool:
     haystack = normalize_space(f"{record.get('title', '')} {record.get('text', '')}").lower()
     meaningful = [keyword.lower() for keyword in keywords if len(keyword.strip()) >= 2]
     return not meaningful or any(keyword in haystack for keyword in meaningful)
+
+
+def _split_vivo_job_desc(value: str) -> tuple[str, str]:
+    parts = re.split(r"(?:能力要求|任职要求)\s*[：:]", value, maxsplit=1)
+    if len(parts) == 2:
+        return parts[0].strip(), parts[1].strip()
+    return value.strip(), ""
 
 
 def remove_fragment(url: str) -> str:
@@ -642,7 +1247,8 @@ def looks_like_job_link(url: str, title: str, keywords: list[str]) -> bool:
     query_keys = {key.lower() for key in urllib.parse.parse_qs(parsed.query)}
     path_parts = [part for part in parsed_path.split("/") if part]
     detail_path_signal = bool(re.search(
-        r"/(?:jobs?|positions?|vacancies|openings?|jobdetail|job-detail|details?)/(?:detail/)?[^/?]+", parsed_path
+        r"/(?:jobs?|positions?|vacancies|openings?|jobdetail|job-detail|details?)/(?:detail/)?[^/?]+"
+        r"|/social/p/\d+", parsed_path
     )) and not parsed_path.endswith("/locationpicker")
     opaque_detail_signal = bool(
         len(path_parts) >= 2
@@ -728,18 +1334,22 @@ def has_verifiable_job_content(text: str) -> bool:
 
 
 def _job_title_from_card(text: str) -> str:
-    for marker in (" 北京 ", " 上海 ", " 深圳 ", " 广州 ", " 杭州 ", " 成都 ", " 职位 ID", " Job ID"):
+    for marker in (
+        " 北京市", " 上海市", " 深圳市", " 广州市", " 杭州市", " 成都市",
+        " 北京 ", " 上海 ", " 深圳 ", " 广州 ", " 杭州 ", " 成都 ", " 职位 ID", " Job ID",
+    ):
         if marker in text:
             return text.split(marker, 1)[0].strip()[:240]
-    return text[:240]
+    return text[:120]
 
 
 def _official_job_fetch_result(
     *, company: str, title: str, city: str, experience: str, duty: str,
-    requirement: str, source_url: str, metadata: dict,
+    requirement: str, source_url: str, metadata: dict, candidate_type: str = "",
 ) -> RawFetchResult:
     text = "\n".join(part for part in (
         title, f"公司：{company}", f"工作地点：{city}" if city else "",
+        f"招聘类型：{candidate_type}" if candidate_type else "",
         f"工作经验：{experience}" if experience else "", "岗位职责：", duty,
         "任职要求：", requirement,
     ) if part)
@@ -759,7 +1369,7 @@ def _title_matches_keyword(title: str, keyword: str) -> bool:
     if keyword_text in title_text:
         return True
     if "后端" in keyword_text and any(token in title_text for token in (
-        "后端", "服务端", "java", "golang", "python", "node.js", "server",
+        "后端", "后台", "服务端", "全栈", "java", "golang", "python", "node.js", "server",
     )) and any(token in title_text for token in ("开发", "研发", "工程师", "架构", "developer", "engineer")):
         return True
     if "software" in keyword_text:
@@ -807,9 +1417,16 @@ def _extract_baidu_initial_data(html: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _rank_official_results(results: list[SearchResult], roles: list[str], limit: int) -> list[SearchResult]:
+def _rank_official_results(
+    results: list[SearchResult], roles: list[str], limit: int,
+    cities: list[str] | None = None, candidate_types: list[str] | None = None,
+) -> list[SearchResult]:
+    wanted_types = " ".join(str(value) for value in candidate_types or [])
+    student_only = any(token in wanted_types for token in ("校招", "应届", "实习")) and "社招" not in wanted_types
+
     def score(result: SearchResult) -> tuple[float, str]:
         title = result.title.lower()
+        text = normalize_space(f"{result.title} {result.snippet}").lower()
         value = 0.0
         for index, role in enumerate(roles):
             role_text = role.lower().strip()
@@ -819,12 +1436,76 @@ def _rank_official_results(results: list[SearchResult], roles: list[str], limit:
                 value = max(value, 78 - index * 6)
         if any(token in title for token in ("产品经理", "运营", "销售", "设计师")):
             value -= 45
+        if cities and any(str(city).lower() in text for city in cities if str(city).strip()):
+            value += 70
+        if "实习" in wanted_types and any(token in text for token in ("实习", "intern")):
+            value += 55
+        if any(token in wanted_types for token in ("校招", "应届")) and any(
+            token in text for token in ("校招", "应届", "校园招聘", "graduate", "campus", "届毕业")
+        ):
+            value += 45
+        if student_only and any(token in text for token in ("社会招聘", "社招", "experienced", "年以上")):
+            value -= 60
         return value, result.title
 
     unique: dict[str, SearchResult] = {}
     for result in results:
-        unique.setdefault(result.url, result)
+        if _official_result_in_scope(result, cities, candidate_types, roles):
+            unique.setdefault(result.url, result)
     return sorted(unique.values(), key=score, reverse=True)[:limit]
+
+
+_COMMON_JOB_CITIES = (
+    "北京", "上海", "深圳", "广州", "杭州", "成都", "南京", "武汉", "西安", "苏州",
+    "长沙", "厦门", "重庆", "天津", "郑州", "合肥", "青岛", "大连", "珠海", "东莞",
+)
+
+
+def _official_result_in_scope(
+    result: SearchResult, cities: list[str] | None, candidate_types: list[str] | None,
+    target_roles: list[str] | None = None,
+) -> bool:
+    text = normalize_space(f"{result.title} {result.snippet} {result.url}").lower()
+    if _is_technical_direction(target_roles or []) and _is_non_technical_title(result.title):
+        return False
+    wanted_cities = [str(city).strip().lower() for city in cities or [] if str(city).strip()]
+    mentioned_cities = [city for city in _COMMON_JOB_CITIES if city.lower() in text]
+    if wanted_cities and mentioned_cities and not any(city in text for city in wanted_cities):
+        return False
+    wanted_types = " ".join(str(value) for value in candidate_types or [])
+    student_only = any(token in wanted_types for token in ("校招", "应届", "实习")) and "社招" not in wanted_types
+    if student_only:
+        student_signal = any(token in text for token in (
+            "实习", "校招", "应届", "校园招聘", "graduate", "campus", "intern", "届毕业",
+        ))
+        social_signal = any(token in text for token in (
+            "社会招聘", "社招", "experienced", "off-campus", "年以上",
+        ))
+        host = (urllib.parse.urlparse(result.url).hostname or "").lower()
+        social_adapter_hosts = {
+            "careers.tencent.com", "zhaopin.meituan.com", "talent.antgroup.com",
+            "talent.didiglobal.com", "career.vivo.com",
+        }
+        if host in social_adapter_hosts and not student_signal:
+            return False
+        if social_signal and not student_signal:
+            return False
+    return True
+
+
+def _is_technical_direction(roles: list[str]) -> bool:
+    text = " ".join(roles).lower()
+    return any(token in text for token in (
+        "开发", "研发", "后端", "前端", "全栈", "算法", "测试", "数据", "软件", "工程师",
+        "java", "python", "golang", "agent", "大模型",
+    ))
+
+
+def _is_non_technical_title(title: str) -> bool:
+    normalized = normalize_space(title).lower()
+    return any(token in normalized for token in (
+        "产品经理", "运营", "销售", "市场", "商务", "人力资源", "招聘", "财务", "法务", "采购", "客服",
+    ))
 
 
 def _looks_like_dynamic_app(html: str) -> bool:

@@ -6,6 +6,7 @@ from app.schemas.search_agent import (
     ActionInboxItem,
     CompanyDiscoveryRequest,
     CompanyDiscoveryResponse,
+    CareerSiteRegistryItem,
     DailySearchRunCreateRequest,
     DailySearchRunResponse,
     DirectionSuggestionRequest,
@@ -30,6 +31,7 @@ from app.search_agent.service import (
     execute_plan,
     get_plan,
     list_companies,
+    list_career_sites,
     list_action_inbox,
     list_daily_search_runs,
     list_plans,
@@ -104,6 +106,14 @@ def action_inbox() -> list[ActionInboxItem]:
 @router.get("/companies", response_model=list[TargetCompanyResponse])
 def companies(target_id: str | None = None) -> list[TargetCompanyResponse]:
     return list_companies(target_id)
+
+
+@router.get("/career-sites", response_model=list[CareerSiteRegistryItem])
+def career_sites(status: str | None = None) -> list[CareerSiteRegistryItem]:
+    try:
+        return list_career_sites(status)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/company-discovery", response_model=CompanyDiscoveryResponse)

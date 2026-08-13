@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.db.session import get_connection
+from app.search_agent.career_site_catalog import seed_career_site_registry
 
 
 SCHEMA = """
@@ -298,6 +299,21 @@ CREATE TABLE IF NOT EXISTS target_companies (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS career_site_registry (
+  company_name TEXT PRIMARY KEY,
+  career_url TEXT NOT NULL,
+  search_url_template TEXT,
+  status TEXT NOT NULL DEFAULT 'verified',
+  supports_detail INTEGER NOT NULL DEFAULT 1,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  failure_count INTEGER NOT NULL DEFAULT 0,
+  last_checked_at TEXT,
+  last_success_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS search_plans (
   id TEXT PRIMARY KEY,
   target_id TEXT NOT NULL REFERENCES job_search_targets(id) ON DELETE CASCADE,
@@ -588,6 +604,7 @@ def init_db() -> None:
     try:
         conn.executescript(SCHEMA)
         ensure_schema_migrations(conn)
+        seed_career_site_registry(conn)
         conn.commit()
     finally:
         conn.close()
@@ -597,6 +614,43 @@ def ensure_schema_migrations(conn) -> None:
     job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(job_posts)").fetchall()}
     if "review_status" not in job_columns:
         conn.execute("ALTER TABLE job_posts ADD COLUMN review_status TEXT NOT NULL DEFAULT 'inbox'")
+    # Older dynamic-page extraction invented fragment URLs because the listing
+    # API did not expose an anchor. These two sites have stable, verified detail
+    # routes; repair existing local records so users do not keep seeing a career
+    # homepage after upgrading.
+    legacy_url_repairs = (
+        (
+            "https://hr.xiaomi.com/website/opportunities.html#official-job-",
+            "https://hr.xiaomi.com/job/view/",
+        ),
+        (
+            "https://zhaopin.kuaishou.cn/#official-job-",
+            "https://zhaopin.kuaishou.cn/recruit/e/#/official/social/job-info/",
+        ),
+    )
+    for old_prefix, new_prefix in legacy_url_repairs:
+        conn.execute(
+            "UPDATE job_posts SET source_url=replace(source_url, ?, ?) WHERE source_url LIKE ?",
+            (old_prefix, new_prefix, f"{old_prefix}%"),
+        )
+        conn.execute(
+            "UPDATE raw_artifacts SET source_url=replace(source_url, ?, ?) WHERE source_url LIKE ?",
+            (old_prefix, new_prefix, f"{old_prefix}%"),
+        )
+        conn.execute(
+            "UPDATE evidence_items SET metadata_json=replace(metadata_json, ?, ?) WHERE metadata_json LIKE ?",
+            (old_prefix, new_prefix, f"%{old_prefix}%"),
+        )
+    conn.execute(
+        """UPDATE job_posts
+           SET title=trim(substr(
+               substr(description, instr(description, char(10)) + 1), 1,
+               instr(substr(description, instr(description, char(10)) + 1), ' 职位 ID：') - 1
+           ))
+           WHERE title LIKE '公司：%'
+             AND instr(description, char(10)) > 0
+             AND instr(substr(description, instr(description, char(10)) + 1), ' 职位 ID：') > 1"""
+    )
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(preparation_reports)").fetchall()}
     if "scope_json" not in columns:
         conn.execute("ALTER TABLE preparation_reports ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'")
@@ -667,6 +721,15 @@ def ensure_schema_migrations(conn) -> None:
     ):
         if column not in company_columns:
             conn.execute(f"ALTER TABLE target_companies ADD COLUMN {column} {definition}")
+    registry_columns = {row["name"] for row in conn.execute("PRAGMA table_info(career_site_registry)").fetchall()}
+    for column, definition in (
+        ("country_code", "TEXT NOT NULL DEFAULT 'CN'"),
+        ("source_name", "TEXT"),
+        ("source_url", "TEXT"),
+    ):
+        if column not in registry_columns:
+            conn.execute(f"ALTER TABLE career_site_registry ADD COLUMN {column} {definition}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_career_site_registry_status ON career_site_registry(status, country_code)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS daily_search_runs (

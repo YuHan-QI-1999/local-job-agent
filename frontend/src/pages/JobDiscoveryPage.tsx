@@ -3,6 +3,7 @@ import React, { useMemo, useState } from "react";
 type Job = {
   id: string; title: string; company_name_raw?: string | null; city?: string | null;
   salary_text?: string | null; education?: string | null; experience?: string | null;
+  job_type?: string | null;
   skills: string[]; source_url?: string | null; status: string; review_status?: string;
   first_seen_at?: string | null; description?: string;
 };
@@ -14,7 +15,7 @@ type Direction = {
 type Company = {
   id: string; target_id?: string | null; name: string; aliases: string[];
   official_url?: string | null; career_url?: string | null; fit_reason?: string | null;
-  fit_score: number; discovery_status: string;
+  fit_score: number; discovery_status: string; stored_job_count: number;
   career_access: "public" | "login_required" | "mixed" | "unknown";
   last_error?: string | null;
 };
@@ -33,6 +34,7 @@ type Recommendation = {
 type Props = {
   jobs: Job[];
   recommendations: Recommendation[];
+  recommendationSummary: { direction_matched_count: number; exclusion_counts: Record<string, number> };
   learnedFeedbackCount: number;
   targetJobs: { job_post_id: string }[];
   targets: Direction[];
@@ -46,6 +48,7 @@ type Props = {
   discoveringCompanies: boolean;
   clearing: boolean;
   onStartDaily: (targetId: string) => Promise<void>;
+  onRefreshCompanyJobs: (targetId: string) => Promise<void>;
   onDiscoverCompanies: (targetId: string) => Promise<void>;
   onPair: () => Promise<void>;
   onClearJobs: () => Promise<void>;
@@ -69,10 +72,12 @@ export function JobDiscoveryPage(props: Props) {
   const direction = props.targets.find(item => item.id === props.activeDirectionId) || props.targets[0];
   const hasCompanyPreference = Boolean(direction?.company_preferences.length);
   const directionCompanies = useMemo(() => props.companies.filter(item => !item.target_id || item.target_id === direction?.id), [props.companies, direction?.id]);
-  const companyJobGroups = useMemo(() => directionCompanies.map(company => ({
-    company,
-    recommendations: props.recommendations.filter(item => officialCompanyJobMatches(item.job, company)).slice(0, 5),
-  })), [directionCompanies, props.recommendations]);
+  const collectableCompanies = useMemo(() => directionCompanies.filter(company => Boolean(company.career_url)), [directionCompanies]);
+  const websiteOnlyCompanies = useMemo(() => directionCompanies.filter(company => !company.career_url && Boolean(company.official_url)), [directionCompanies]);
+  const companyJobGroups = useMemo(() => collectableCompanies.map(company => {
+    const allRecommendations = props.recommendations.filter(item => officialCompanyJobMatches(item.job, company));
+    return { company, storedJobCount: company.stored_job_count, matchingJobCount: allRecommendations.length, recommendations: allRecommendations.slice(0, 5) };
+  }), [collectableCompanies, props.recommendations]);
   const groupedJobIds = useMemo(() => new Set(companyJobGroups.flatMap(group => group.recommendations.map(item => item.job.id))), [companyJobGroups]);
   const visible = useMemo(() => mode === "inbox" ? props.recommendations.map(item => item.job).filter(job => !groupedJobIds.has(job.id)) : props.jobs.filter(job => mode === "all" || (job.review_status || "inbox") === mode), [props.jobs, props.recommendations, mode, groupedJobIds]);
   const recommendationByJob = useMemo(() => new Map(props.recommendations.map(item => [item.job.id, item])), [props.recommendations]);
@@ -82,8 +87,8 @@ export function JobDiscoveryPage(props: Props) {
   const isSafari = typeof navigator !== "undefined"
     && /Safari/i.test(navigator.userAgent)
     && !/(Chrome|Chromium|CriOS|Edg)/i.test(navigator.userAgent);
-  const verifiedCompanies = directionCompanies.filter(company => company.discovery_status === "verified" || company.career_url);
-  const queuedCompanies = directionCompanies.filter(company => ["suggested", "searching"].includes(company.discovery_status));
+  const verifiedCompanies = collectableCompanies;
+  const queuedCompanies = directionCompanies.filter(company => Boolean(company.career_url) && ["suggested", "searching"].includes(company.discovery_status));
   const failedCompanies = directionCompanies.filter(company => ["failed", "unverified"].includes(company.discovery_status));
   const loginCompanies = directionCompanies.filter(company => company.career_access === "login_required" && company.career_url);
   const companyJobCount = companyJobGroups.reduce((sum, group) => sum + group.recommendations.length, 0);
@@ -94,7 +99,7 @@ export function JobDiscoveryPage(props: Props) {
     { number: "01", title: "确认目标", detail: !direction ? "先说明公司类型和岗位" : hasCompanyPreference ? `${direction.company_preferences.join("、")} · ${searchedRoleNames.length} 个岗位名` : "还需填写目标公司偏好", state: hasCompanyPreference ? "done" : "active" },
     { number: "02", title: "生成公司池", detail: directionCompanies.length ? `${directionCompanies.length} 家候选公司` : "AI 结合方向与简历推荐", state: !hasCompanyPreference ? "pending" : directionCompanies.length ? "done" : "active" },
     { number: "03", title: "核对招聘官网", detail: queuedCompanies.length ? `${queuedCompanies.length} 家正在排队核对` : verifiedCompanies.length ? `${verifiedCompanies.length} 个入口可打开` : failedCompanies.length ? `${failedCompanies.length} 家需要重试` : "验证入口并处理登录", state: !directionCompanies.length ? "pending" : queuedCompanies.length ? "active" : verifiedCompanies.length ? "done" : "attention" },
-    { number: "04", title: "查看匹配岗位", detail: companyJobCount ? `${companyJobCount} 个官网岗位已排序` : "每家公司最多保留 5 个", state: !verifiedCompanies.length ? "pending" : companyJobCount ? "done" : "active" },
+    { number: "04", title: "查看匹配岗位", detail: companyJobCount ? `${companyJobCount} 个官网岗位已排序` : "有效岗位全部入库，页面只展示高匹配项", state: !verifiedCompanies.length ? "pending" : companyJobCount ? "done" : "active" },
   ];
 
   const run = async (key: string, action: () => Promise<void>) => {
@@ -110,11 +115,19 @@ export function JobDiscoveryPage(props: Props) {
   return (
     <section className="recommendation-page page-enter">
       <header className="recommendation-hero">
-        <div><span className="eyebrow">岗位推荐</span><h1>你只需要判断：想不想继续了解</h1><p>搜索词、来源安排和去重在后台完成。推荐理由是初步判断，原岗位和来源始终可以打开核对。</p></div>
+        <div><span className="eyebrow">匹配岗位</span><h1>你只需要判断：想不想继续了解</h1><p>搜索词、来源安排和去重在后台完成。匹配理由是初步判断，原岗位和来源始终可以打开核对。</p></div>
         <div className="recommendation-run">
           {direction ? <><span>当前方向</span><strong>{direction.name}</strong><small>{direction.roles.join(" · ")} · {modeName(direction.search_mode)}</small><button disabled={props.busy} onClick={() => props.onStartDaily(direction.id)}>{props.busy ? "正在安排…" : "再找一批岗位"}</button><button className="text-button" onClick={props.onDirections}>调整方向</button></> : <><strong>还没有求职方向</strong><small>先确认核心岗位词，系统才知道应该找什么。</small><button onClick={props.onDirections}>设置方向</button></>}
         </div>
       </header>
+
+      {direction && props.recommendationSummary.direction_matched_count > 0 && <section className="recommendation-funnel">
+        <div><span>本地热岗位库</span><strong>{props.recommendationSummary.direction_matched_count}</strong><small>个岗位命中目标方向</small></div>
+        <i aria-hidden="true">→</i>
+        <div><span>硬条件筛选</span><strong>{Object.values(props.recommendationSummary.exclusion_counts).reduce((sum, count) => sum + count, 0)}</strong><small>个因城市、届别或经验等未进入推荐</small></div>
+        <i aria-hidden="true">→</i>
+        <div><span>符合条件</span><strong>{props.recommendations.length}</strong><small>个岗位满足当前硬条件</small></div>
+      </section>}
 
       <section className="career-route" aria-label="公司官网找岗流程">
         <div className="career-route-map">
@@ -134,7 +147,7 @@ export function JobDiscoveryPage(props: Props) {
           firstLoginCompany ? <><strong>先完成需要登录的官网</strong><p>{loginCompanies.length} 个入口需要你亲自登录。系统不会读取或保存账号密码。</p><a className="button-link" href={firstLoginCompany.career_url!} target="_blank" rel="noreferrer">打开 {firstLoginCompany.name} 招聘官网 ↗</a></> :
           !verifiedCompanies.length && failedCompanies.length ? <><strong>{previousLocalSearchFailure ? "上轮失败是因为本地搜索服务未启动" : "这一轮没有确认到可信入口"}</strong><p>{previousLocalSearchFailure ? "现在已经支持自动切换公网备用搜索，并会优先使用已核对的官方入口。" : "可以重新检索；系统会继续排除招聘平台聚合页，只保留公司自己的招聘站点。"}</p><button onClick={() => props.onDiscoverCompanies(direction.id)}>用新方式重新检索</button></> :
           !companyJobCount ? <><strong>入口已找到，等待岗位入库</strong><p>{verifiedCompanies.length} 个招聘入口可用。公开页面会继续自动采集，也可以主动再运行一轮。</p><button disabled={props.busy} onClick={() => props.onStartDaily(direction.id)}>{props.busy ? "正在安排…" : "继续检索岗位"}</button></> :
-          <><strong>先看每家公司的前 5 名</strong><p>共 {companyJobCount} 个官网岗位已按相关性排序，再决定哪些值得深入分析。</p><a className="button-link" href="#company-job-results">查看官网岗位 ↓</a></>}
+          <><strong>先看每家公司的高匹配岗位</strong><p>有效岗位已经进入本地库；这里只展示每家公司排序靠前的结果。</p><a className="button-link" href="#company-job-results">查看官网岗位 ↓</a></>}
           <small className="career-safety-note">不会自动登录、绕过验证码或替你投递</small>
         </aside>
       </section>
@@ -142,18 +155,22 @@ export function JobDiscoveryPage(props: Props) {
       <section className="company-discovery-board" id="company-entry-table">
         <header>
           <div><span className="eyebrow">第一步 · 锁定公司入口</span><h2>目标公司招聘官网</h2><p>AI 按当前方向生成公司池；本轮同时搜索：{searchedRoleNames.join("、") || "尚未设置岗位"}{direction?.candidate_types?.length ? `；${direction.candidate_types.join("、")}` : ""}。</p></div>
-          <button disabled={!direction || props.discoveringCompanies} onClick={() => direction && (hasCompanyPreference ? props.onDiscoverCompanies(direction.id) : props.onDirections())}>{props.discoveringCompanies ? "正在生成公司池并核对官网…" : !hasCompanyPreference ? "先填写公司偏好" : directionCompanies.length ? "重新按偏好检索公司" : "AI 按公司偏好检索"}</button>
+          <div className="company-discovery-actions">
+            <button disabled={!direction || props.discoveringCompanies || props.busy} onClick={() => direction && (directionCompanies.length ? props.onRefreshCompanyJobs(direction.id) : hasCompanyPreference ? props.onDiscoverCompanies(direction.id) : props.onDirections())}>{props.busy ? "正在宽检索官网岗位…" : props.discoveringCompanies ? "正在生成公司池并核对官网…" : !hasCompanyPreference ? "先填写公司偏好" : directionCompanies.length ? "重新检索这些公司的岗位" : "AI 按公司偏好检索"}</button>
+            {direction && directionCompanies.length > 0 && hasCompanyPreference && <button className="text-button" disabled={props.discoveringCompanies} onClick={() => props.onDiscoverCompanies(direction.id)}>重新生成公司池</button>}
+          </div>
         </header>
-        {directionCompanies.length > 0 ? <div className="company-table-wrap"><table className="company-entry-table">
-          <thead><tr><th>公司</th><th>目标相关性</th><th>招聘入口</th><th>访问方式</th><th>已找到岗位</th></tr></thead>
-          <tbody>{companyJobGroups.map(({ company, recommendations }) => <tr key={company.id}>
+        {collectableCompanies.length > 0 ? <><div className="company-list-heading"><div><strong>可直接检索岗位</strong><small>{collectableCompanies.length} 家 · 已通过真实岗位采集验证</small></div></div><div className="company-table-wrap"><table className="company-entry-table">
+          <thead><tr><th>公司</th><th>目标相关性</th><th>招聘入口</th><th>访问方式</th><th>已入库岗位</th></tr></thead>
+          <tbody>{companyJobGroups.map(({ company, storedJobCount, matchingJobCount, recommendations }) => <tr key={company.id}>
             <td><strong>{company.name}</strong><small>{company.fit_reason || "符合当前目标方向"}</small></td>
             <td><span className="company-fit-score">{Math.round(company.fit_score)}%</span></td>
             <td>{company.career_url ? <a href={company.career_url} target="_blank" rel="noreferrer">{company.career_access === "login_required" ? "登录招聘官网" : "打开招聘官网"} ↗</a> : company.official_url ? <a href={company.official_url} target="_blank" rel="noreferrer">打开公司官网 ↗</a> : <span className={`verification-state ${company.discovery_status}`}>{companyStatus(company.discovery_status)}{company.last_error && <small>{friendlyCompanyError(company.last_error)}</small>}</span>}</td>
             <td><span className={`access-badge ${company.career_access}`}>{accessLabel(company.career_access)}</span></td>
-            <td><strong>{recommendations.length}</strong><small> / 最多展示 5 个</small></td>
+            <td><strong>{storedJobCount}</strong><small> 个已入库 · {matchingJobCount} 个符合当前条件</small></td>
           </tr>)}</tbody>
-        </table></div> : <div className="company-discovery-empty"><strong>还没有按这个方向生成公司池</strong>{direction?.company_preferences.length ? <p>准备按“{direction.company_preferences.join("、")}”结合岗位、城市和简历能力挑选公司，再核对招聘官网。</p> : <p>先填写目标公司偏好：既可以是“互联网大厂、AI 创业公司”，也可以直接填写“小红书、字节跳动”。</p>}<button className="secondary-button" onClick={props.onDirections}>{direction?.company_preferences.length ? "检查公司偏好" : "去填写公司偏好"}</button></div>}
+        </table></div></> : !directionCompanies.length && <div className="company-discovery-empty"><strong>还没有按这个方向生成公司池</strong>{direction?.company_preferences.length ? <p>准备按“{direction.company_preferences.join("、")}”结合岗位、城市和简历能力挑选公司，再核对招聘官网。</p> : <p>先填写目标公司偏好：既可以是“互联网大厂、AI 创业公司”，也可以直接填写“小红书、字节跳动”。</p>}<button className="secondary-button" onClick={props.onDirections}>{direction?.company_preferences.length ? "检查公司偏好" : "去填写公司偏好"}</button></div>}
+        {websiteOnlyCompanies.length > 0 && <section className="website-only-companies"><header><div><strong>仅推荐招聘官网</strong><small>{websiteOnlyCompanies.length} 家 · 尚未稳定取得真实岗位详情</small></div><p>这些入口可以手动浏览，但不会显示“0 个岗位”，也不会混入自动采集结果。</p></header><div className="website-only-grid">{websiteOnlyCompanies.map(company => <article key={company.id}><div><strong>{company.name}</strong><small>{company.fit_reason || "符合当前目标方向"}</small></div><a href={company.official_url!} target="_blank" rel="noreferrer">访问招聘官网 ↗</a></article>)}</div></section>}
       </section>
 
       {companyJobGroups.some(group => group.recommendations.length) && <section className="company-job-results" id="company-job-results">
@@ -269,12 +286,19 @@ function officialCompanyJobMatches(job: Job, company: Company) {
   try {
     const sourceHost = new URL(job.source_url).hostname.toLowerCase();
     const careerHost = new URL(company.career_url).hostname.toLowerCase();
-    return sourceHost === careerHost || sourceHost.endsWith(`.${careerHost}`);
+    const aliases: Record<string, string[]> = {
+      "careers.tencent.com": ["join.qq.com"], "join.qq.com": ["careers.tencent.com"],
+      "zhaopin.kuaishou.cn": ["campus.kuaishou.cn"], "campus.kuaishou.cn": ["zhaopin.kuaishou.cn"],
+      "hr.xiaomi.com": ["xiaomi.jobs.f.mioffice.cn"], "xiaomi.jobs.f.mioffice.cn": ["hr.xiaomi.com"],
+      "career.vivo.com": ["hr-campus.vivo.com"], "hr-campus.vivo.com": ["career.vivo.com"],
+      "join.yuewen.com": ["yuewen.zhiye.com"], "yuewen.zhiye.com": ["join.yuewen.com"],
+    };
+    return [careerHost, ...(aliases[careerHost] || [])].some(host => sourceHost === host || sourceHost.endsWith(`.${host}`));
   } catch {
     return false;
   }
 }
-function companyStatus(value: string) { return ({ suggested: "等待检索", searching: "正在核对", verified: "已确认", unverified: "未找到可信入口", failed: "本轮检索失败" } as Record<string, string>)[value] || value; }
+function companyStatus(value: string) { return ({ suggested: "官网候选待验证", searching: "正在核对", verified: "已确认", unverified: "未找到可信入口", failed: "本轮检索失败" } as Record<string, string>)[value] || value; }
 function accessLabel(value: Company["career_access"]) { return ({ public: "可直接浏览", login_required: "需要登录", mixed: "部分需登录", unknown: "待确认" } as Record<string, string>)[value]; }
 function friendlyCompanyError(value: string) {
   if (/connection refused|Errno 61/i.test(value)) return "本地搜索服务未启动，系统将尝试公网备用搜索";

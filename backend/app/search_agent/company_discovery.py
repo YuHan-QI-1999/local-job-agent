@@ -8,6 +8,7 @@ from app.llm.providers import get_provider_preset
 from app.llm.secrets import get_api_key
 from app.resumes.service import get_resume
 from app.settings.model_settings import ensure_default_model_settings
+from app.search_agent.career_site_catalog import OFFICIAL_CAREER_URLS, VERIFIED_CAREER_SITES
 
 
 COMPANY_POOLS = {
@@ -16,8 +17,9 @@ COMPANY_POOLS = {
         "快手", "网易", "滴滴", "小米", "华为",
     ],
     "互联网中厂": [
-        "哔哩哔哩", "小红书", "知乎", "得物App", "携程集团", "同程旅行", "唯品会",
-        "Soul", "Keep", "货拉拉", "转转", "汽车之家", "虎牙", "斗鱼", "贝壳找房",
+        "哔哩哔哩", "小红书", "知乎", "得物", "携程集团", "同程旅行", "唯品会",
+        "喜马拉雅", "阅文集团", "米哈游", "商汤科技", "Soul", "Keep", "货拉拉", "转转",
+        "汽车之家", "虎牙", "斗鱼", "贝壳找房",
     ],
     "人工智能": [
         "商汤科技", "科大讯飞", "智谱AI", "MiniMax", "月之暗面", "百川智能", "第四范式",
@@ -25,33 +27,6 @@ COMPANY_POOLS = {
     "金融科技": ["蚂蚁集团", "京东科技", "度小满", "陆金所", "众安保险"],
     "游戏": ["腾讯", "网易", "米哈游", "莉莉丝游戏", "叠纸游戏", "完美世界"],
 }
-
-# Known official entries are a deterministic fallback. They are intentionally
-# usable without a local meta-search service; job collection is a separate step.
-OFFICIAL_CAREER_URLS = {
-    "字节跳动": "https://jobs.bytedance.com/experienced/",
-    "腾讯": "https://careers.tencent.com/zh-cn/",
-    "阿里巴巴": "https://talent.alibaba.com/",
-    "美团": "https://zhaopin.meituan.com/",
-    "百度": "https://talent.baidu.com/jobs/social",
-    "小红书": "https://job.xiaohongshu.com/",
-    "快手": "https://zhaopin.kuaishou.cn/",
-    "京东": "https://jobs.jd.com/",
-    "拼多多": "https://careers.pinduoduo.com/",
-    "网易": "https://hr.163.com/",
-    "蚂蚁集团": "https://talent.antgroup.com/",
-    "哔哩哔哩": "https://jobs.bilibili.com/",
-    "米哈游": "https://jobs.mihoyo.com/",
-    "携程": "https://careers.ctrip.com/",
-    "携程集团": "https://careers.ctrip.com/",
-    "滴滴": "https://talent.didiglobal.com/",
-    "小米": "https://hr.xiaomi.com/job",
-    "华为": "https://career.huawei.com/",
-    "得物App": "https://campus.dewu.com/",
-    "同程旅行": "https://mhr.ly.com/recruit/schoolPortal/",
-    "唯品会": "https://app-tc.mokahr.com/m/social-recruitment/vipshophr/10038",
-}
-
 
 def propose_companies(target, resume_id: str | None, max_companies: int) -> tuple[list[dict], bool, str | None]:
     resume = get_resume(resume_id) if resume_id else None
@@ -124,7 +99,10 @@ def _request_ai_candidates(target, resume, max_companies: int, settings: dict, a
         f"求职目标：{target_context}\n简历画像：{resume_context or '未提供'}"
     )
     reply = chat_completion(
-        ModelConnection(provider=settings["provider"], base_url=settings["base_url"], model=settings["model"], api_key=api_key),
+        ModelConnection(
+            provider=settings["provider"], base_url=settings["base_url"],
+            model=settings["model"], api_key=api_key, timeout=8,
+        ),
         [{"role": "system", "content": "只输出严格 JSON，不要 Markdown。"}, {"role": "user", "content": prompt}],
         max_tokens=2200,
     ).strip()

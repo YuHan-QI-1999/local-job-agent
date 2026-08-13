@@ -456,6 +456,7 @@ type JobRecommendation = {
   freshness: { status: string; label: string; days_old?: number | null };
   duplicate: { possible: boolean; related_job_ids: string[]; reason?: string | null };
 };
+type RecommendationSummary = { direction_matched_count: number; exclusion_counts: Record<string, number> };
 
 type SearchTermPreview = { target_id: string; search_mode: string; core_roles: string[]; accepted_aliases: string[]; keywords: string[]; exclude_keywords: string[]; platform_queries: string[]; public_queries: string[]; queries: string[] };
 
@@ -483,6 +484,7 @@ type TargetCompany = {
   id: string; target_id?: string | null; name: string; aliases: string[]; official_url?: string | null;
   career_url?: string | null; target_keywords: string[]; enabled: boolean;
   fit_reason?: string | null; fit_score: number; discovery_status: string;
+  stored_job_count: number;
   career_access: "public" | "login_required" | "mixed" | "unknown";
   career_url_source: string; last_error?: string | null;
 };
@@ -631,6 +633,7 @@ function App() {
   const [directionSuggestions, setDirectionSuggestions] = useState<DirectionSuggestion[]>([]);
   const [searchTermPreview, setSearchTermPreview] = useState<SearchTermPreview | null>(null);
   const [recommendations, setRecommendations] = useState<JobRecommendation[]>([]);
+  const [recommendationSummary, setRecommendationSummary] = useState<RecommendationSummary>({ direction_matched_count: 0, exclusion_counts: {} });
   const [learnedFeedbackCount, setLearnedFeedbackCount] = useState(0);
   const [directionBusy, setDirectionBusy] = useState("");
   const [dailyRuns, setDailyRuns] = useState<DailySearchRun[]>([]);
@@ -793,14 +796,15 @@ function App() {
     const directionId = directionOverride || activeDirectionId || targets[0]?.id;
     if (directionId) {
       const [recommendationResult, previewResult] = await Promise.all([
-        api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(directionId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
+        api<{ items: JobRecommendation[]; learned_feedback_count: number; direction_matched_count: number; exclusion_counts: Record<string, number> }>(`/jobs/recommendations?target_id=${encodeURIComponent(directionId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
         api<SearchTermPreview>(`/search-agent/targets/${directionId}/search-preview`),
       ]);
       setRecommendations(recommendationResult.items);
       setLearnedFeedbackCount(recommendationResult.learned_feedback_count);
+      setRecommendationSummary({ direction_matched_count: recommendationResult.direction_matched_count, exclusion_counts: recommendationResult.exclusion_counts });
       setSearchTermPreview(previewResult);
     } else {
-      setRecommendations([]); setLearnedFeedbackCount(0); setSearchTermPreview(null);
+      setRecommendations([]); setRecommendationSummary({ direction_matched_count: 0, exclusion_counts: {} }); setLearnedFeedbackCount(0); setSearchTermPreview(null);
     }
     const nextTargetId = activeTargetId && targetItems.items.some((item) => item.id === activeTargetId)
       ? activeTargetId : targetItems.items[0]?.id || "";
@@ -1418,9 +1422,9 @@ function App() {
     applyDirectionDraft(target);
     setDirectionSuggestions([]);
     Promise.all([
-      api<{ items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(targetId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
+      api<{ items: JobRecommendation[]; learned_feedback_count: number; direction_matched_count: number; exclusion_counts: Record<string, number> }>(`/jobs/recommendations?target_id=${encodeURIComponent(targetId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
       api<SearchTermPreview>(`/search-agent/targets/${targetId}/search-preview`),
-    ]).then(([result, preview]) => { setRecommendations(result.items); setLearnedFeedbackCount(result.learned_feedback_count); setSearchTermPreview(preview); }).catch(err => setError(String(err)));
+    ]).then(([result, preview]) => { setRecommendations(result.items); setRecommendationSummary({ direction_matched_count: result.direction_matched_count, exclusion_counts: result.exclusion_counts }); setLearnedFeedbackCount(result.learned_feedback_count); setSearchTermPreview(preview); }).catch(err => setError(String(err)));
   }
 
   function newDirection() {
@@ -1485,6 +1489,24 @@ function App() {
     } finally { setDailyRunBusy(false); }
   }
 
+  async function refreshCompanyJobs(targetId: string) {
+    setDailyRunBusy(true); setError("");
+    try {
+      await api<DailySearchRun>("/search-agent/daily-runs", {
+        method: "POST", body: JSON.stringify({
+          target_id: targetId,
+          include_public_search: false,
+          include_platform_search: false,
+          search_base_url: searchBaseUrl || null,
+        }),
+      });
+      [1500, 5000, 12000, 30000, 60000].forEach(delay => window.setTimeout(
+        () => refresh().catch(err => setError(String(err))), delay,
+      ));
+      await refresh();
+    } finally { setDailyRunBusy(false); }
+  }
+
   async function discoverTargetCompanies(targetId: string) {
     setCompanyDiscoveryBusy(true); setError("");
     try {
@@ -1492,7 +1514,7 @@ function App() {
         method: "POST",
         body: JSON.stringify({
           target_id: targetId, resume_id: selectedResume || null,
-          max_companies: 20, jobs_per_company: 5,
+          max_companies: 35, jobs_per_company: 100,
           search_base_url: searchBaseUrl || null, execute_immediately: true,
         }),
       });
@@ -1507,14 +1529,16 @@ function App() {
   }
 
   async function refreshOperationalState() {
-    const [runs, inbox, browser, policies, pairingStatus] = await Promise.allSettled([
+    const [runs, plans, inbox, browser, policies, pairingStatus] = await Promise.allSettled([
       api<DailySearchRun[]>("/search-agent/daily-runs"),
+      api<SearchPlan[]>("/search-agent/plans"),
       api<ActionInboxItem[]>("/search-agent/action-inbox"),
       api<{ items: BrowserTask[] }>("/browser/tasks"),
       api<AutomationPolicy[]>("/automation/policies"),
       api<BrowserPairingStatus>("/browser/pairings/status"),
     ]);
     if (runs.status === "fulfilled") setDailyRuns(runs.value);
+    if (plans.status === "fulfilled") setSearchPlans(plans.value);
     if (inbox.status === "fulfilled") setActionInbox(inbox.value);
     if (browser.status === "fulfilled") setBrowserTasks(browser.value.items);
     if (policies.status === "fulfilled") setAutomationPolicies(policies.value);
@@ -2159,6 +2183,7 @@ function App() {
       {activeView === "search" && searchMode !== "import" && <JobDiscoveryPage
         jobs={jobs}
         recommendations={recommendations}
+        recommendationSummary={recommendationSummary}
         learnedFeedbackCount={learnedFeedbackCount}
         targetJobs={targetJobs}
         targets={searchTargets}
@@ -2168,10 +2193,11 @@ function App() {
         browserTasks={browserTasks}
         pairing={browserPairing}
         pairingStatus={browserPairingStatus}
-        busy={dailyRunBusy}
+        busy={dailyRunBusy || searchPlans.some(plan => plan.status === "running")}
         discoveringCompanies={companyDiscoveryBusy}
         clearing={jobsClearing}
         onStartDaily={startDailySearch}
+        onRefreshCompanyJobs={refreshCompanyJobs}
         onDiscoverCompanies={discoverTargetCompanies}
         onPair={createBrowserPairing}
         onClearJobs={clearAllJobData}

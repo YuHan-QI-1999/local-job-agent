@@ -21,6 +21,7 @@ class JobPostResponse(BaseModel):
     salary_text: str | None = None
     education: str | None = None
     experience: str | None = None
+    job_type: str | None = None
     description: str
     duties: list[str]
     requirements: list[str]
@@ -90,3 +91,5 @@ class JobRecommendationResponse(BaseModel):
 class JobRecommendationListResponse(BaseModel):
     items: list[JobRecommendationResponse]
     learned_feedback_count: int = 0
+    direction_matched_count: int = 0
+    exclusion_counts: dict[str, int] = Field(default_factory=dict)

@@ -22,9 +22,13 @@ from app.connectors.company_career import (
     CompanyCareerConnector,
     allowed_company_url,
     dynamic_record_url,
+    dynamic_record_fit_score,
+    enrich_dynamic_records_from_html,
     extract_dynamic_job_records,
     extract_links,
     extract_structured_job_links,
+    preferred_search_urls,
+    _rank_official_results,
 )
 from app.connectors.documents import document_connector_status, extract_document_text, fetch_extracted_document
 from app.connectors.url import html_to_text
@@ -57,8 +61,8 @@ from app.tasks.worker import run_worker_once
 from app.schemas.search_agent import CompanyDiscoveryRequest, DailySearchRunCreateRequest, DirectionSuggestionRequest, JobSearchTargetUpsert, SearchIntentRequest, SearchPlanCreateRequest, TargetCompanyUpsert
 from app.schemas.automation import AutomationPolicyUpsert
 from app.automation.service import run_due_automation_once, upsert_policy
-from app.search_agent.service import create_daily_search_run, create_plan, discover_companies, execute_daily_search_run, execute_plan, get_daily_search_run, get_plan, list_action_inbox, list_companies, preview_search_terms, suggest_directions, upsert_company, upsert_target
-from app.search_agent.service import _looks_like_job_search_result
+from app.search_agent.service import create_daily_search_run, create_plan, discover_companies, execute_daily_search_run, execute_plan, get_daily_search_run, get_plan, list_action_inbox, list_career_sites, list_companies, preview_search_terms, suggest_directions, upsert_company, upsert_target
+from app.search_agent.service import _aggregate_plan_status, _existing_job_is_reusable, _looks_like_job_search_result
 from app.search_agent.intent import analyze_search_intent
 from app.tasks.repository import SearchTaskRepository
 from app.connectors.http_safety import validate_public_http_url
@@ -120,6 +124,78 @@ def test_candidate_job_review_status_persists_and_target_shortlists() -> None:
     assert update_job_review_status(job.id, "ignored").review_status == "ignored"
     create_target_job(job.id, None, "considering", 0, None)
     assert list_jobs(review_status="shortlisted")[0].id == job.id
+
+
+def test_company_list_counts_all_official_jobs_and_campus_host_aliases() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="腾讯目标", roles=["后端开发"]))
+    upsert_company(TargetCompanyUpsert(
+        target_id=target.id, name="腾讯", aliases=["腾讯科技"],
+        career_url="https://careers.tencent.com/zh-cn/", discovery_status="verified", career_access="public",
+    ))
+    campus_job = import_text_evidence(TextImportRequest(
+        title="腾讯 后端开发工程师", text="腾讯科技 后端开发工程师\n上海\n岗位要求：Python",
+        source_url="https://join.qq.com/post/123", source_type="company_career", item_type="job_post",
+    ))
+    parse_evidence_as_job(campus_job.id)
+    non_official_job = import_text_evidence(TextImportRequest(
+        title="腾讯 后端开发工程师", text="腾讯科技 后端开发工程师\n上海\n岗位要求：Python",
+        source_url="https://www.zhipin.com/job_detail/456", source_type="job_board", item_type="job_post",
+    ))
+    parse_evidence_as_job(non_official_job.id)
+
+    company = list_companies(target.id)[0]
+
+    assert company.stored_job_count == 1
+
+
+def test_domestic_career_site_catalog_separates_candidates_from_verified_sites() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+
+    all_sites = list_career_sites()
+    verified = list_career_sites("verified")
+    candidates = list_career_sites("candidate")
+
+    assert len(verified) == 13
+    assert len(candidates) >= 40
+    assert len(all_sites) == len(verified) + len(candidates)
+    assert next(item for item in verified if item.company_name == "蚂蚁集团").supports_detail is True
+    assert next(item for item in verified if item.company_name == "阅文集团").supports_detail is True
+    oppo = next(item for item in candidates if item.company_name == "OPPO")
+    assert oppo.supports_detail is False
+    assert oppo.source_name == "Campus2026"
+    assert oppo.source_url == "https://github.com/namewyf/Campus2026"
+    assert next(item for item in candidates if item.company_name == "宇树科技").source_name == "Xbotics具身智能招聘汇总"
+
+
+def test_promoted_domestic_catalog_site_becomes_available_to_company_discovery() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE career_site_registry SET status='verified', supports_detail=1 WHERE company_name='阿里巴巴'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    target = upsert_target(JobSearchTargetUpsert(
+        name="阿里目标", roles=["软件开发"], company_preferences=["阿里巴巴"], company_sizes=["互联网大厂"],
+    ))
+
+    result = discover_companies(CompanyDiscoveryRequest(
+        target_id=target.id, max_companies=1, jobs_per_company=2, execute_immediately=False,
+    ))
+
+    assert result.companies[0].name == "阿里巴巴"
+    assert result.companies[0].career_url == "https://talent.alibaba.com/"
+    assert result.companies[0].discovery_status == "verified"
+    assert get_plan(result.plan_id).steps[0].connector_id == "company_career"
 
 
 def test_user_controls_direction_and_resume_suggestions_stay_optional() -> None:
@@ -213,9 +289,17 @@ def test_company_discovery_builds_direction_scoped_company_table_and_five_job_st
     assert result.companies[0].career_url == "https://job.xiaohongshu.com/"
     assert result.companies[0].discovery_status == "verified"
     assert result.companies[0].career_url_source == "catalog"
+    assert all(company.career_url or company.official_url for company in result.companies)
+    website_only = [company for company in result.companies if not company.career_url]
+    assert website_only
+    assert all(company.official_url for company in website_only)
+    assert all(company.discovery_status == "suggested" for company in website_only)
     assert list_companies(target.id)[0].fit_score >= list_companies(target.id)[-1].fit_score
     plan = get_plan(result.plan_id)
-    assert len(plan.steps) >= 6
+    assert len(plan.steps) == len([company for company in result.companies if company.career_url])
+    assert all(step.query["company_id"] not in {company.id for company in website_only} for step in plan.steps)
+    assert all(step.connector_id == "company_career" for step in plan.steps)
+    assert all(not step.requires_user_action for step in plan.steps)
     assert all(step.query.get("max_jobs_per_company", step.query.get("max_results")) == 5 for step in plan.steps)
     assert all(step.query["company_id"] for step in plan.steps)
 
@@ -316,6 +400,42 @@ def test_company_career_uses_tencent_official_job_api(monkeypatch) -> None:
     assert "熟悉 Python 和 Go" in fetched.text
 
 
+def test_company_career_uses_tencent_campus_api_with_structured_city(monkeypatch) -> None:
+    connector = CompanyCareerConnector()
+
+    def official_json(url: str, **kwargs):
+        if url.endswith("/position/searchPosition"):
+            assert kwargs["body"]["keyword"] == "后端开发"
+            return {"status": 0, "data": {"positionList": [{
+                "postId": "1210646470286783488", "positionTitle": "后台开发",
+                "workCities": "深圳总部 北京 上海", "projectName": "日常实习",
+                "recruitLabelName": "日常实习", "bgs": "CSIG IEG",
+            }]}}
+        assert "getJobDetailsByPostId" in url
+        return {"status": 0, "data": {
+            "postId": "1210646470286783488", "title": "后台开发",
+            "workCityList": ["深圳总部", "北京", "上海"],
+            "desc": "负责实现和优化产品功能以及关键服务。",
+            "request": "熟练掌握 Java、Go 等一门开发语言。",
+        }}
+
+    monkeypatch.setattr(connector, "request_json", official_json)
+    results = asyncio.run(connector.search(SearchQuery(
+        keyword="后端开发", filters={
+            "start_urls": ["https://careers.tencent.com/zh-cn/"],
+            "keywords": ["后端开发"], "roles": ["后端开发"], "cities": ["上海"],
+            "candidate_types": ["校招", "实习"], "max_results": 5,
+        },
+    )))
+    fetched = asyncio.run(connector.fetch(SourceRef(title=results[0].title, url=results[0].url)))
+
+    assert results[0].url == (
+        "https://join.qq.com/jobdesc.html?postId=1210646470286783488&recruitType=%E6%97%A5%E5%B8%B8%E5%AE%9E%E4%B9%A0"
+    )
+    assert "工作地点：深圳总部、北京、上海" in fetched.text
+    assert "招聘类型：日常实习" in fetched.text
+
+
 def test_company_career_uses_meituan_official_job_api(monkeypatch) -> None:
     connector = CompanyCareerConnector()
 
@@ -342,6 +462,98 @@ def test_company_career_uses_meituan_official_job_api(monkeypatch) -> None:
     assert results[0].url == "https://zhaopin.meituan.com/web/position/detail?jobUnionId=456"
     assert "公司：美团" in fetched.text
     assert "熟悉 Java 和分布式系统" in fetched.text
+
+
+def test_company_career_uses_yuewen_company_job_api(monkeypatch) -> None:
+    connector = CompanyCareerConnector()
+
+    def official_json(url: str, **kwargs):
+        assert url == "https://joinapi.yuewen.com/getJobList"
+        return {"code": "0", "data": [{
+            "jobTitle": "全栈开发工程师", "workLocationName": "上海市",
+            "duty": ["负责海外业务平台全栈开发和 Agent 开发"],
+            "require": ["精通 Core Java 或 Golang，熟悉 Node.js"],
+            "applyUrl": "http://yuewen.zhiye.com/form?fromPage=job&jobAdId=abc-123",
+        }]}
+
+    monkeypatch.setattr(connector, "request_json", official_json)
+    results = asyncio.run(connector.search(SearchQuery(
+        keyword="后端开发", filters={
+            "start_urls": ["https://join.yuewen.com/social"],
+            "roles": ["后端开发"], "keywords": ["Java"], "max_results": 5,
+            "candidate_types": ["社招"],
+        },
+    )))
+    fetched = asyncio.run(connector.fetch(SourceRef(title=results[0].title, url=results[0].url)))
+
+    assert len(results) == 1
+    assert results[0].url == "https://yuewen.zhiye.com/form?fromPage=job&jobAdId=abc-123"
+    assert "公司：阅文集团" in fetched.text
+    assert "精通 Core Java 或 Golang" in fetched.text
+
+
+def test_company_career_uses_antgroup_official_job_api(monkeypatch) -> None:
+    connector = CompanyCareerConnector()
+
+    def official_json(url: str, **kwargs):
+        if url.endswith("/search"):
+            assert kwargs["body"]["key"] == "后端开发"
+            return {"success": True, "content": [{
+                "id": 25073005972803, "name": "蚂蚁集团-数据工程师-后端开发",
+                "description": "负责具身智能数据平台后端开发",
+                "requirement": "熟悉 Java 和分布式系统",
+            }]}
+        assert url.endswith("/detail")
+        return {"success": True, "content": {
+            "id": 25073005972803, "name": "蚂蚁集团-数据工程师-后端开发",
+            "workLocations": ["上海"], "experience": {"from": 5},
+            "description": "负责具身智能数据平台后端开发",
+            "requirement": "熟悉 Java 和分布式系统",
+        }}
+
+    monkeypatch.setattr(connector, "request_json", official_json)
+    results = asyncio.run(connector.search(SearchQuery(
+        keyword="后端开发", filters={
+            "start_urls": ["https://talent.antgroup.com/"],
+            "keywords": ["后端开发"], "max_results": 5,
+        },
+    )))
+    fetched = asyncio.run(connector.fetch(SourceRef(title=results[0].title, url=results[0].url)))
+
+    assert len(results) == 1
+    assert results[0].url.endswith("positionId=25073005972803")
+    assert "公司：蚂蚁集团" in fetched.text
+    assert "熟悉 Java 和分布式系统" in fetched.text
+
+
+def test_company_career_uses_vivo_official_job_api(monkeypatch) -> None:
+    connector = CompanyCareerConnector()
+
+    def official_json(url: str, **kwargs):
+        if url.endswith("/page"):
+            assert kwargs["body"]["keyword"] == "后端开发"
+            return {"code": 0, "data": [{
+                "job_id": "M123", "job_title": "后端开发工程师",
+                "job_desc": "岗位职责：负责服务平台开发。\n任职要求：熟悉 Java 和分布式系统。",
+            }]}
+        return {"code": 0, "data": {
+            "job_id": "M123", "job_title": "后端开发工程师", "yoe_min": 3,
+            "job_location_list": [{"city": "深圳"}],
+            "job_desc": "岗位职责：负责服务平台开发。\n任职要求：熟悉 Java 和分布式系统。",
+        }}
+
+    monkeypatch.setattr(connector, "request_json", official_json)
+    results = asyncio.run(connector.search(SearchQuery(
+        keyword="后端开发", filters={
+            "start_urls": ["https://career.vivo.com/jobs"],
+            "keywords": ["后端开发"], "max_results": 5,
+        },
+    )))
+    fetched = asyncio.run(connector.fetch(SourceRef(title=results[0].title, url=results[0].url)))
+
+    assert results[0].url == "https://career.vivo.com/job-detail?_irjid=M123"
+    assert "公司：vivo" in fetched.text
+    assert "任职要求：\n熟悉 Java 和分布式系统" in fetched.text
 
 
 def test_company_career_uses_baidu_official_server_data(monkeypatch) -> None:
@@ -399,7 +611,62 @@ def test_daily_search_plan_includes_enabled_target_companies() -> None:
 
     company_steps = [step for step in plan.steps if step.connector_id == "company_career"]
     assert len(company_steps) == 1
-    assert company_steps[0].query["max_results"] == 5
+    assert company_steps[0].query["max_results"] == 100
+    assert company_steps[0].query["collection_mode"] == "filtered_catalog"
+    assert company_steps[0].query["collection_keywords"] == ["开发", "研发", "工程师", "技术"]
+    assert company_steps[0].query["refresh_existing"] is False
+
+
+def test_daily_company_check_reuses_existing_job_without_refetching_detail(monkeypatch) -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(name="增量官网检查", roles=["后端开发"], cities=["上海"]))
+    upsert_company(TargetCompanyUpsert(
+        target_id=target.id, name="百度", career_url="https://talent.baidu.com/jobs/social",
+        discovery_status="verified", career_access="public", career_url_source="catalog",
+    ))
+    source_url = "https://talent.baidu.com/jobs/detail/GRADUATE/existing"
+    job = parse_evidence_as_job(import_text_evidence(TextImportRequest(
+        title="上海后端开发工程师", text="百度 上海后端开发工程师\n上海\n校园招聘\n负责后端开发与服务稳定性建设。",
+        source_url=source_url, source_type="company_career", item_type="job_post",
+    )).id)
+
+    async def fake_search(self, query):
+        return [SearchResult(
+            title="上海后端开发工程师", url=source_url,
+            source_type="company_career", snippet="上海 校园招聘",
+        )]
+
+    async def unexpected_fetch(self, ref):
+        raise AssertionError("an unchanged official URL must not refetch its JD during a daily check")
+
+    monkeypatch.setattr(CompanyCareerConnector, "search", fake_search)
+    monkeypatch.setattr(CompanyCareerConnector, "fetch", unexpected_fetch)
+    run = create_daily_search_run(DailySearchRunCreateRequest(
+        target_id=target.id, include_public_search=False,
+    ))
+    execute_daily_search_run(run.id)
+    step = get_plan(run.plan_id).steps[0]
+    refreshed_job = next(item for item in list_jobs() if item.id == job.id)
+
+    assert step.status == "completed"
+    assert step.task_id is None
+    assert step.result_count == 1
+    assert refreshed_job.last_seen_at >= job.last_seen_at
+
+
+def test_incremental_check_refreshes_incomplete_legacy_job_rows() -> None:
+    query = {"cities": ["上海"], "candidate_types": ["校招", "实习"]}
+
+    assert _existing_job_is_reusable({
+        "source_url": "https://jobs.example.com/campus/1", "city": "上海",
+        "job_type": "实习", "experience": None, "description": "后端开发实习生",
+    }, query) is True
+    assert _existing_job_is_reusable({
+        "source_url": "https://jobs.example.com/campus/2", "city": None,
+        "job_type": "实习", "experience": "2026年", "description": "后端开发实习生",
+    }, query) is False
 
 
 def test_deleting_one_of_two_resumes_with_shared_source_keeps_the_other_readable() -> None:
@@ -551,7 +818,7 @@ def test_recommendations_explain_direction_freshness_duplicates_and_feedback() -
     ))
     first_job = parse_evidence_as_job(first_evidence.id)
     second_job = parse_evidence_as_job(second_evidence.id)
-    update_job_review_status(first_job.id, "ignored", "公司不考虑", target.id)
+    update_job_review_status(first_job.id, "ignored", "薪资不符", target.id)
 
     result = list_recommendations(target.id)
     recommendation = next(item for item in result.items if item.job.id == second_job.id)
@@ -560,8 +827,7 @@ def test_recommendations_explain_direction_freshness_duplicates_and_feedback() -
     assert recommendation.freshness.status == "new"
     assert recommendation.duplicate.possible is True
     assert first_job.id in recommendation.duplicate.related_job_ids
-    assert any("公司不考虑" in effect for effect in recommendation.feedback_effects)
-    assert recommendation.relevance_level == "conflict"
+    assert recommendation.relevance_level in {"strong", "possible"}
     assert result.learned_feedback_count == 1
 
 
@@ -586,15 +852,54 @@ def test_recommendations_respect_salary_education_and_experience_settings() -> N
 
     result = list_recommendations(target.id)
     fitting_item = next(item for item in result.items if item.job.id == fitting_job.id)
-    conflicting_item = next(item for item in result.items if item.job.id == conflicting_job.id)
 
     assert any("薪资" in reason for reason in fitting_item.reasons)
     assert any("学历" in reason for reason in fitting_item.reasons)
     assert any("经验" in reason for reason in fitting_item.reasons)
-    assert any("薪资" in conflict for conflict in conflicting_item.conflicts)
-    assert any("学历" in conflict for conflict in conflicting_item.conflicts)
-    assert any("经验" in conflict for conflict in conflicting_item.conflicts)
-    assert fitting_item.rank_score > conflicting_item.rank_score
+    assert conflicting_job.id not in {item.job.id for item in result.items}
+
+
+def test_recommendations_hard_filter_city_candidate_type_and_student_experience() -> None:
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(TEST_DATA_DIR)
+    init_db()
+    target = upsert_target(JobSearchTargetUpsert(
+        name="上海校招实习", roles=["后端开发"], cities=["上海"],
+        candidate_types=["校招", "实习"], experiences=["在校生", "应届生"],
+    ))
+    accepted = parse_evidence_as_job(import_text_evidence(TextImportRequest(
+        title="后端开发实习生",
+        text="示例科技 后端开发实习生\n上海\n面向在校生，负责后端服务开发，要求熟悉 Python、Redis 和 MySQL。",
+        source_type="manual_text", item_type="job_post",
+    )).id)
+    social = parse_evidence_as_job(import_text_evidence(TextImportRequest(
+        title="后端开发工程师",
+        text="示例科技 后端开发工程师\n上海\n3年以上\n社会招聘岗位，负责后端服务开发，要求熟悉 Python、Redis 和 MySQL。",
+        source_type="manual_text", item_type="job_post",
+    )).id)
+    wrong_city = parse_evidence_as_job(import_text_evidence(TextImportRequest(
+        title="后端开发校招",
+        text="示例科技 后端开发校招\n北京\n面向应届生，负责后端服务开发，要求熟悉 Python、Redis 和 MySQL。",
+        source_type="manual_text", item_type="job_post",
+    )).id)
+    unknown_type = parse_evidence_as_job(import_text_evidence(TextImportRequest(
+        title="后端开发工程师",
+        text="示例科技 后端开发工程师\n上海\n负责后端服务开发，要求熟悉 Python、Redis 和 MySQL，参与系统稳定性建设。",
+        source_type="manual_text", item_type="job_post",
+    )).id)
+
+    result = list_recommendations(target.id)
+
+    assert [item.job.id for item in result.items] == [accepted.id]
+    assert social.id not in {item.job.id for item in result.items}
+    assert wrong_city.id not in {item.job.id for item in result.items}
+    assert unknown_type.id not in {item.job.id for item in result.items}
+    assert result.direction_matched_count == 4
+    assert result.exclusion_counts == {
+        "candidate_type_mismatch": 1,
+        "city_mismatch": 1,
+        "candidate_type_unverified": 1,
+    }
 
 
 def test_search_term_preview_respects_user_expansion_mode() -> None:
@@ -2854,11 +3159,11 @@ def test_job_search_agent_builds_company_public_and_platform_steps() -> None:
 
     assert any(step.connector_id == "company_career" for step in plan.steps)
     assert len([step for step in plan.steps if step.connector_id == "web_job_search"]) == 2
-    assert any(step.connector_id == "company_official_browser" for step in plan.steps)
+    assert not any(step.connector_id == "company_official_browser" for step in plan.steps)
     platform_steps = [step for step in plan.steps if step.connector_id.endswith("_browser")]
-    assert len(platform_steps) == 4
+    assert len(platform_steps) == 3
     assert all(step.requires_user_action for step in platform_steps)
-    assert plan.estimated_pages == 32
+    assert plan.estimated_pages == 28
 
 
 def test_platform_only_search_plan_pauses_for_user_action() -> None:
@@ -2875,6 +3180,12 @@ def test_platform_only_search_plan_pauses_for_user_action() -> None:
     assert executed.status == "waiting_user"
     assert all(step.status == "waiting_user" for step in executed.steps)
     assert all("验证码" in (step.user_action_reason or "") for step in executed.steps)
+
+
+def test_plan_with_partial_import_failure_is_finished_not_running() -> None:
+    assert _aggregate_plan_status(["completed", "partial_failed"]) == "partial_failed"
+    assert _aggregate_plan_status(["completed", "failed"]) == "partial_failed"
+    assert _aggregate_plan_status(["completed", "running"]) == "running"
 
 
 def test_saving_direction_supersedes_old_plan_and_browser_prompts() -> None:
@@ -2984,7 +3295,8 @@ def test_company_career_extracts_job_records_from_dynamic_json() -> None:
     payload = {
         "data": {"list": [
             {"id": 31967, "name": "后端开发工程师", "description": "1、负责服务架构设计、开发和稳定性建设。" * 4,
-             "requirement": "熟悉 Python、数据库和分布式系统。", "workPlaceList": [{"name": "北京"}]},
+             "requirement": "熟悉 Python、数据库和分布式系统。", "workPlaceList": [{"name": "北京"}],
+             "detailUrl": "/social/job/31967"},
             {"id": "filter-1", "name": "职位类别", "description": "太短"},
         ]}
     }
@@ -2995,9 +3307,138 @@ def test_company_career_extracts_job_records_from_dynamic_json() -> None:
     assert records[0]["job_id"] == "31967"
     assert "任职要求" in records[0]["text"]
     assert "北京" in records[0]["text"]
-    assert dynamic_record_url(records[0]["page_url"], records[0]["job_id"]) == (
-        "https://jobs.example.com/social#official-job-31967"
+    assert dynamic_record_url(records[0]["page_url"], records[0]["job_id"], records[0]["detail_url"]) == (
+        "https://jobs.example.com/social/job/31967"
     )
+
+
+def test_bytedance_search_entry_and_detail_follow_candidate_type() -> None:
+    campus_url = preferred_search_urls(
+        ["https://jobs.bytedance.com/experienced/"], ["后端开发"], ["校招", "实习"]
+    )[0]
+    social_url = preferred_search_urls(
+        ["https://jobs.bytedance.com/experienced/"], ["后端开发"], ["社招"]
+    )[0]
+
+    assert campus_url.startswith("https://jobs.bytedance.com/campus/position?")
+    assert social_url.startswith("https://jobs.bytedance.com/experienced/position?")
+    assert dynamic_record_url(campus_url, "12345") == (
+        "https://jobs.bytedance.com/campus/position/12345/detail"
+    )
+
+
+def test_student_search_entries_use_real_campus_and_internship_channels() -> None:
+    candidate_types = ["校招", "实习"]
+
+    assert preferred_search_urls(
+        ["https://careers.tencent.com/zh-cn/"], ["后端开发"], candidate_types
+    ) == ["https://join.qq.com/"]
+    assert preferred_search_urls(
+        ["https://zhaopin.kuaishou.cn/"], ["后端开发"], candidate_types
+    ) == ["https://campus.kuaishou.cn/recruit/campus/e/#/campus/jobs/"]
+    assert preferred_search_urls(
+        ["https://jobs.bilibili.com/"], ["后端开发"], candidate_types
+    ) == [
+        "https://jobs.bilibili.com/campus/positions?type=0",
+        "https://jobs.bilibili.com/campus/positions?type=3",
+    ]
+    assert preferred_search_urls(
+        ["https://hr.xiaomi.com/job"], ["后端开发"], candidate_types
+    ) == [
+        "https://xiaomi.jobs.f.mioffice.cn/internship/",
+        "https://xiaomi.jobs.f.mioffice.cn/campus/",
+    ]
+    assert preferred_search_urls(
+        ["https://talent.antgroup.com/"], ["后端开发"], candidate_types
+    ) == ["https://talent.antgroup.com/campus-full-list"]
+
+
+def test_dynamic_student_records_keep_structured_city_and_candidate_type() -> None:
+    payload = {"result": {"list": [{
+        "id": 12763,
+        "name": "强化学习算法研究员",
+        "description": "负责强化学习和多模态模型的研发与落地。" * 5,
+        "positionDemand": "熟悉 Python、PyTorch 和大模型训练。",
+        "workLocationDicts": [{"name": "深圳", "code": "Shenzhen"}, {"name": "上海", "code": "shanghai"}],
+    }]}}
+
+    records = extract_dynamic_job_records(
+        payload, "https://campus.kuaishou.cn/recruit/campus/e/#/campus/jobs/", allow_listing=True,
+    )
+
+    assert len(records) == 1
+    assert "工作地点：深圳、上海" in records[0]["text"]
+    assert "招聘类型：校园招聘" in records[0]["text"]
+    assert dynamic_record_url(records[0]["page_url"], records[0]["job_id"]) == (
+        "https://campus.kuaishou.cn/recruit/campus/e/#/campus/job-info/12763"
+    )
+
+
+def test_dynamic_student_records_support_xiaomi_city_info_and_intern_type() -> None:
+    payload = {"data": {"job_post_list": [{
+        "id": "7671097989041998107", "title": "AI属性工程师-2027届",
+        "description": "负责协助团队将大模型能力落地到研发流程。" * 5,
+        "requirement": "本科及以上在读，掌握 Python 和 Agent 应用开发。",
+        "city_info": {"code": "CT_125", "name": "上海", "en_name": "Shanghai"},
+        "recruit_type": {"id": "202", "name": "实习", "en_name": "Intern"},
+    }]}}
+
+    records = extract_dynamic_job_records(
+        payload, "https://xiaomi.jobs.f.mioffice.cn/internship/", allow_listing=True,
+    )
+
+    assert "工作地点：上海" in records[0]["text"]
+    assert "招聘类型：实习" in records[0]["text"]
+    assert dynamic_record_url(records[0]["page_url"], records[0]["job_id"]) == (
+        "https://xiaomi.jobs.f.mioffice.cn/internship/position/7671097989041998107/detail"
+    )
+
+
+def test_dynamic_job_cards_enrich_and_prioritize_target_city_internships() -> None:
+    records = [
+        {"job_id": "1", "title": "后端开发实习生", "text": "岗位职责：开发服务。"},
+        {"job_id": "2", "title": "后端开发实习生", "text": "岗位职责：开发服务。"},
+    ]
+    html = """
+      <a data-id="1" href="/campus/position/1/detail"><div class="positionItem-subTitle"><span>杭州</span><span>实习</span></div></a>
+      <a data-id="2" href="/campus/position/2/detail"><div class="positionItem-subTitle"><span>上海</span><span>实习</span></div></a>
+    """
+
+    enriched = enrich_dynamic_records_from_html(html, records)
+    ranked = sorted(
+        enriched,
+        key=lambda record: dynamic_record_fit_score(
+            record, ["后端开发"], cities=["上海"], candidate_types=["校招", "实习"]
+        ),
+        reverse=True,
+    )
+
+    assert "工作地点：上海" in ranked[0]["text"]
+    assert "招聘类型：实习" in ranked[0]["text"]
+    assert ranked[0]["job_id"] == "2"
+
+
+def test_official_api_ranking_applies_city_and_candidate_type_before_limit() -> None:
+    results = [
+        SearchResult(title="后端开发工程师", url="https://jobs.example.com/1", source_type="company_career", snippet="北京 社会招聘 3年以上"),
+        SearchResult(title="后端开发工程师（实习）", url="https://jobs.example.com/2", source_type="company_career", snippet="上海 实习 本科在校生"),
+        SearchResult(title="高级后端开发工程师", url="https://zhaopin.meituan.com/web/position/detail?id=3", source_type="company_career", snippet="上海 技术平台"),
+    ]
+
+    ranked = _rank_official_results(
+        results, ["后端开发"], 10, cities=["上海"], candidate_types=["校招", "实习"]
+    )
+
+    assert [item.url for item in ranked] == ["https://jobs.example.com/2"]
+
+
+def test_parser_does_not_treat_graduation_year_as_experience() -> None:
+    parsed = parse_job_text(
+        "后端开发实习生\n上海\n面向2027届毕业生（2026年9月毕业），本科在读，实习4个月。"
+    )
+
+    assert parsed.experience is None
+    assert parsed.job_type == "实习生"
 
 
 def test_company_career_dynamic_json_supports_huawei_field_names() -> None:
