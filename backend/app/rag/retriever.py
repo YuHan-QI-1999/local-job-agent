@@ -29,7 +29,11 @@ class RetrievalHit:
 
 
 def tokenize(text: str) -> set[str]:
-    tokens = set(re.findall(r"[A-Za-z0-9_#+.-]+|[\u4e00-\u9fff]{2,}", text.lower()))
+    tokens = set(re.findall(r"[A-Za-z0-9_#+.-]+", text.lower()))
+    # Overlapping pairs let Chinese questions match phrases inside longer
+    # sentences without adding a tokenizer/model dependency.
+    for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        tokens.update(phrase[index:index + 2] for index in range(len(phrase) - 1))
     return {token for token in tokens if len(token.strip()) >= 2}
 
 
