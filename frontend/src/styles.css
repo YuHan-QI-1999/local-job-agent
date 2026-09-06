@@ -648,6 +648,15 @@ button.source-card:hover { border-color: #8da5b0; background: #eef4f6; color: va
 .career-safety-note { margin-top: 12px; color: #8fa5af; font-size: 8px; line-height: 1.5; }
 
 .company-discovery-board, .company-job-results { background: var(--paper); border: 1px solid var(--line); border-radius: 24px; padding: 24px; display: grid; gap: 18px; margin-bottom: 20px; scroll-margin-top: 18px; }
+.company-discovery-board { padding: 0; overflow: hidden; }
+.company-discovery-board > summary { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 17px 20px; cursor: pointer; list-style: none; }
+.company-discovery-board > summary::-webkit-details-marker { display: none; }
+.company-discovery-board > summary span, .company-discovery-board > summary strong, .company-discovery-board > summary small { display: block; }
+.company-discovery-board > summary strong { font-size: 14px; }
+.company-discovery-board > summary small { margin-top: 4px; color: var(--slate); font-size: 10px; }
+.company-discovery-board > summary em { color: var(--blue); font-size: 10px; font-style: normal; font-weight: 800; }
+.company-discovery-board[open] > summary { border-bottom: 1px solid var(--line); background: #f7fafb; }
+.company-discovery-board > section { display: grid; gap: 18px; padding: 20px; }
 .company-discovery-board > header, .company-job-results > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; }
 .company-discovery-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
 .company-discovery-board h2, .company-job-results h2 { margin: 5px 0 7px; }
@@ -803,6 +812,7 @@ button.source-card:hover { border-color: #8da5b0; background: #eef4f6; color: va
 .recommendation-run strong { margin: 5px 0; }
 .recommendation-run small { margin-bottom: 12px; color: var(--slate); }
 .recommendation-run button { width: 100%; margin-top: 5px; }
+.recommendation-run > span { margin-bottom: 8px; color: var(--ink); font-size: 12px; font-weight: 750; }
 .recommendation-funnel { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; align-items: center; gap: 14px; margin: -8px 0 22px; padding: 16px 20px; border: 1px solid var(--line); background: #f7f9fa; }
 .recommendation-funnel > div { display: grid; gap: 2px; }
 .recommendation-funnel span, .recommendation-funnel small { color: var(--slate); font-size: 10px; }
@@ -814,6 +824,10 @@ button.source-card:hover { border-color: #8da5b0; background: #eef4f6; color: va
 .human-action-strip p, .human-action-strip small { display: block; margin: 0; }
 .human-action-strip small { margin-top: 3px; color: #81684e; }
 .browser-execution-guide { display: grid; grid-template-columns: minmax(250px, .78fr) minmax(0, 1.22fr); gap: 0; margin: -2px 0 20px; border: 1px solid #91a6b0; background: #f8fafb; box-shadow: 0 12px 28px rgba(25,36,45,.055); }
+.browser-execution-guide { grid-template-columns: minmax(250px, .78fr) minmax(0, 1.22fr); }
+.browser-execution-guide > summary { grid-column: 1 / -1; padding: 14px 18px; color: var(--blue-deep); font-size: 11px; font-weight: 800; cursor: pointer; list-style: none; }
+.browser-execution-guide > summary::-webkit-details-marker { display: none; }
+.browser-execution-guide[open] > summary { border-bottom: 1px solid var(--line); background: #edf3f5; }
 .browser-execution-guide > header { display: grid; grid-template-columns: 34px 1fr; gap: 13px; align-content: center; padding: 22px 24px; border-right: 1px solid var(--line); }
 .browser-execution-guide .connection-lamp { display: grid; place-items: center; width: 32px; height: 32px; border: 1px solid #a6b6bd; border-radius: 50%; color: #976027; font: 800 9px ui-monospace, monospace; }
 .browser-execution-guide.connected .connection-lamp { border-color: #638974; background: #dfece5; color: #46715a; }
@@ -1026,6 +1040,18 @@ button.source-card:hover { border-color: #8da5b0; background: #eef4f6; color: va
 .application-handoff { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; padding: 28px 30px; border: 1px solid #9cadb5; border-top: 4px solid var(--amber); background: #fbfcfc; }
 .application-handoff h1 { margin: 5px 0 7px; font: 600 34px/1.15 "Iowan Old Style", "Songti SC", serif; }
 .application-handoff p { margin: 0; color: var(--slate); font-size: 11px; }
+.application-job-picker { padding: 18px 20px; border: 1px solid var(--line-dark); background: #f7f9fa; }
+.application-job-picker > header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.application-job-picker > header strong { font-size: 13px; }
+.application-job-picker > div:not(.application-job-picker-empty) { display: flex; flex-wrap: wrap; gap: 8px; }
+.application-job-picker > div > button { display: grid; min-width: 190px; flex: 1 1 220px; gap: 3px; padding: 12px 14px; border-color: var(--line); background: white; color: var(--ink); text-align: left; }
+.application-job-picker > div > button:hover { border-color: #8ea2ac; background: #fff; }
+.application-job-picker > div > button.active { border-color: var(--blue); box-shadow: inset 3px 0 var(--blue); background: var(--blue-pale); }
+.application-job-picker button span, .application-job-picker button strong, .application-job-picker button small { display: block; }
+.application-job-picker button span { color: var(--blue); font-size: 9px; font-weight: 800; }
+.application-job-picker button strong { font-size: 12px; }
+.application-job-picker button small { color: var(--slate); font-size: 10px; }
+.application-job-picker-empty { display: flex; align-items: center; justify-content: space-between; gap: 14px; color: var(--slate); font-size: 12px; }
 .application-track { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); border: 1px solid var(--line-dark); background: #f2f5f6; }
 .application-track div { display: flex; align-items: center; gap: 8px; min-height: 54px; padding: 10px 13px; border-right: 1px solid var(--line); color: #7a898f; font-size: 10px; }
 .application-track div:last-child { border-right: 0; }

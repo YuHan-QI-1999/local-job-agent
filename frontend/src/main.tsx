@@ -817,7 +817,10 @@ function App() {
       const refreshedApplication = ar.items.find((item) => item.id === selectedApplication.id);
       if (refreshedApplication) setSelectedApplication(refreshedApplication);
     }
-    if (!selectedJob && j.items[0]) setSelectedJob(j.items[0].id);
+    // The application workspace must never silently pick an arbitrary job from
+    // the whole library.  Only a job the user explicitly added to "重点岗位"
+    // can become the current application context.
+    if (!selectedJob && targetItems.items[0]) setSelectedJob(targetItems.items[0].job_post_id);
     if (!selectedResume && r.items[0]) setSelectedResume(r.items[0].id);
   }
 
@@ -1152,6 +1155,24 @@ function App() {
       setApplicationNotes(""); setResumeExport(null); setResumeOptimization(null); setBrowserAssist(null);
     }
     navigate("apply");
+  }
+
+  async function selectApplicationJob(jobId: string) {
+    setSelectedJob(jobId);
+    const existing = applications.find(item => item.job_post_id === jobId);
+    if (existing) {
+      await loadApplicationRecord(existing.id);
+      return;
+    }
+    setSelectedApplication(null);
+    setApplicationEvents([]);
+    setApplicationStatus("draft");
+    setApplicationNotes("");
+    setResumeExport(null);
+    setResumeOptimization(null);
+    setBrowserAssist(null);
+    const target = targetJobs.find(item => item.job_post_id === jobId);
+    if (target?.resume_id) setSelectedResume(target.resume_id);
   }
 
   async function loadApplicationEvents(applicationId: string) {
@@ -1932,6 +1953,7 @@ function App() {
     .sort((left, right) => Number(right.status === "confirmed") - Number(left.status === "confirmed")) || [];
   const applicationContextJob = jobs.find(item => item.id === (selectedApplication?.job_post_id || selectedJob));
   const applicationContextResume = resumes.find(item => item.id === (selectedApplication?.resume_id || selectedResume));
+  const applicationTargetJobs = targetJobs.filter((target, index, all) => all.findIndex(item => item.job_post_id === target.job_post_id) === index);
   const applicationStage = selectedApplication?.status || applicationStatus;
   const selectedProviderPreset = providerPresets.find((item) => item.id === modelSettingsDraft?.provider);
   const viewMeta: Record<AppView, { eyebrow: string; title: string; description: string }> = {
@@ -2365,28 +2387,29 @@ function App() {
 
       {activeView === "apply" && <div className="application-page page-enter">
         <header className="application-handoff">
-          <div><span className="eyebrow">当前推进岗位</span><h1>{applicationContextJob?.title || "先从重点岗位选择一份工作"}</h1><p>{[applicationContextJob?.company_name_raw, applicationContextJob?.city, applicationContextResume?.name].filter(Boolean).join(" · ") || "从重点岗位进入时，系统会自动带上岗位和简历。"}</p></div>
+          <div><span className="eyebrow">求职进度</span><h1>{applicationContextJob?.title || "选择一个重点岗位"}</h1><p>{[applicationContextJob?.company_name_raw, applicationContextJob?.city, applicationContextResume?.name].filter(Boolean).join(" · ") || "这里仅显示你主动加入重点岗位的机会。"}</p></div>
           {applicationContextJob?.source_url && <a className="source-pill" href={applicationContextJob.source_url} target="_blank" rel="noreferrer">核对原岗位 ↗</a>}
         </header>
-        <div className="application-track" aria-label="投递推进阶段">
+        <section className="application-job-picker"><header><strong>正在推进</strong><button className="text-button" onClick={() => navigate("targets")}>管理重点岗位</button></header>{applicationTargetJobs.length ? <div>{applicationTargetJobs.map(target => <button className={target.job_post_id === selectedJob ? "active" : ""} key={target.id} onClick={() => selectApplicationJob(target.job_post_id).catch((err) => setError(String(err)))}><span>{target.job.company_name_raw || "公司待确认"}</span><strong>{target.job.title}</strong><small>{target.job.city || "地点待确认"} · {targetStatusLabel(target.status)}</small></button>)}</div> : <div className="application-job-picker-empty"><span>还没有重点岗位</span><button onClick={() => navigate("search")}>去岗位推荐选择</button></div>}</section>
+        {applicationContextJob && <div className="application-track" aria-label="投递推进阶段">
           {["draft", "ready", "applied", "written_test", "interview", "offer"].map((status, index) => <div className={applicationStageRank(applicationStage) >= index ? "done" : ""} key={status}><span>{applicationStageRank(applicationStage) > index ? "✓" : index + 1}</span><strong>{applicationStageName(status)}</strong></div>)}
-        </div>
+        </div>}
       <section className="grid application-grid">
         <div className="panel">
-          <span className="eyebrow">岗位交接单</span><h2>{selectedApplication ? "更新这份岗位的进度" : "建立投递记录"}</h2>
+          <span className="eyebrow">投递记录</span><h2>{selectedApplication ? "更新进度" : "建立投递记录"}</h2>
           <div className="row application-row">
             <label>
-              当前阶段
+              阶段
               <select value={applicationStatus} onChange={(e: any) => setApplicationStatus(e.target.value)}>
                 <option value="draft">准备材料</option><option value="ready">可以投递</option><option value="applied">已投递</option><option value="written_test">笔试中</option><option value="interview">面试中</option><option value="offer">已获 Offer</option><option value="rejected">未通过</option><option value="withdrawn">已放弃</option>
               </select>
             </label>
             <label className="wide-field">
               备注
-              <textarea value={applicationNotes} onChange={(e: any) => setApplicationNotes(e.target.value)} placeholder="投递渠道、联系人、截止时间或需要记住的事项" />
+              <textarea value={applicationNotes} onChange={(e: any) => setApplicationNotes(e.target.value)} placeholder="渠道、联系人、截止时间等" />
             </label>
             <button onClick={() => (selectedApplication ? updateApplicationRecord() : createApplicationRecord()).catch((err) => setError(String(err)))} disabled={!selectedJob}>
-              {selectedApplication ? "保存阶段和备注" : "为当前岗位建立记录"}
+              {selectedApplication ? "保存" : "建立记录"}
             </button>
           </div>
           <div className="task-list">
@@ -2954,6 +2977,10 @@ function applicationStageName(status: string) {
     draft: "准备材料", ready: "可以投递", applied: "已投递",
     written_test: "笔试", interview: "面试", offer: "Offer",
   } as Record<string, string>)[status] || status;
+}
+
+function targetStatusLabel(status: string) {
+  return ({ considering: "考虑中", preparing: "准备中", ready: "可以投递", applied: "已投递", interviewing: "面试中", offer: "已获 Offer", rejected: "已结束", archived: "已归档" } as Record<string, string>)[status] || status;
 }
 
 function factTypeLabel(value: string) {
