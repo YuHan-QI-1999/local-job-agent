@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.rag.retriever import RetrievalHit, retrieve
+from app.rag.retriever import RetrievalHit, lexical_retrieve, matching_excerpt, retrieve
 from app.rag.settings import ensure_default_rag_settings
 
 
@@ -10,19 +10,17 @@ LOW_CONFIDENCE_ANSWER_PREFIX = (
 )
 
 
-def evidence_search_answer(query: str, limit: int = 5) -> dict:
+def evidence_search_answer(query: str, limit: int = 5, *, interviews_only: bool = False) -> dict:
     status = ensure_default_rag_settings()
     requested_limit = min(limit, status.settings.top_k)
-    hits = retrieve(
-        query,
-        limit=requested_limit,
-        retriever=status.settings.retriever,
-        min_score=status.settings.min_score,
-    )
-    retriever_name = hits[0].retriever if hits else status.settings.retriever
+    retriever_name = "lexical" if interviews_only else status.settings.retriever
+    if interviews_only:
+        hits = lexical_retrieve(query, requested_limit, status.settings.min_score, item_type="interview_exp")
+    else:
+        hits = retrieve(query, requested_limit, retriever_name, status.settings.min_score)
     if not hits:
         return {
-            "answer": NO_EVIDENCE_ANSWER,
+            "answer": "没有找到匹配的已导入面经。" if interviews_only else NO_EVIDENCE_ANSWER,
             "citations": [],
             "retriever": retriever_name,
             "low_confidence": True,
@@ -30,12 +28,12 @@ def evidence_search_answer(query: str, limit: int = 5) -> dict:
 
     bullet_lines = []
     for index, hit in enumerate(hits, start=1):
-        snippet = hit.text.replace("\n", " ")
-        if len(snippet) > 220:
-            snippet = snippet[:217] + "..."
+        snippet = matching_excerpt(query, hit.text)
         bullet_lines.append(f"{index}. {snippet}")
     low_confidence = all(hit.citation.credibility < 0.5 for hit in hits)
     answer_prefix = LOW_CONFIDENCE_ANSWER_PREFIX if low_confidence else "Found relevant local evidence:"
+    if interviews_only:
+        answer_prefix = "以下面经可信度较低，请核对原文。" if low_confidence else "在本地面经中找到以下片段。"
     return {
         "answer": answer_prefix + "\n" + "\n".join(bullet_lines),
         "citations": [citation_to_dict(hit) for hit in hits],

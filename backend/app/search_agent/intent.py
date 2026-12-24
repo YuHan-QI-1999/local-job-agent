@@ -45,20 +45,26 @@ def analyze_search_intent(payload: SearchIntentRequest) -> SearchIntentResponse:
     if not experiences:
         legacy_experience = _allowed_value(enhanced.get("experience") or baseline.get("experience"), EXPERIENCE_OPTIONS)
         experiences = [legacy_experience] if legacy_experience else []
-    candidate_types = [value for value in merged_list("candidate_types", 3) if value in ("社招", "校招", "实习")]
-    if not candidate_types:
-        legacy_candidate_type = _allowed_value(enhanced.get("candidate_type") or baseline.get("candidate_type"), ("社招", "校招", "实习"))
-        candidate_types = [legacy_candidate_type] if legacy_candidate_type else []
-    job_type = _allowed_value(enhanced.get("job_type") or baseline.get("job_type"), ("全职", "兼职", "实习"))
+    # Explicit channel choices and exclusions cannot be widened by a suggestion.
+    candidate_types = baseline["candidate_types"]
+    if not candidate_types and not _CHANNEL.search(payload.text):
+        proposed = merged_list("candidate_types") or [enhanced.get("candidate_type")]
+        candidate_types = [value for value in proposed if value in _CHANNELS]
+    job_type = baseline["job_type"] or _allowed_value(enhanced.get("job_type"), ("全职", "兼职", "实习"))
+    if job_type == "实习" and candidate_types and candidate_types != ["实习"]:
+        job_type = None
     company_sizes = [value for value in merged_list("company_sizes", 6) if value in COMPANY_SIZE_OPTIONS]
-    summary = str(enhanced.get("summary") or baseline["summary"]).strip()[:400]
+    if _OPEN_SIZE.search(payload.text):
+        company_sizes = []
+    excluded = [word for word in merged_list("exclude_keywords", 16) if not _CHANNEL.search(word)]
+    summary = _summary(merged_list("cities", 8), experiences, candidate_types, job_type, company_sizes)
     return SearchIntentResponse(
         summary=summary, roles=merged_list("roles", 8), cities=merged_list("cities", 8),
         company_sizes=company_sizes, experience=experiences[0] if experiences else None, experiences=experiences,
         candidate_type=candidate_types[0] if candidate_types else None, candidate_types=candidate_types,
         job_type=job_type, industries=merged_list("industries", 8),
         include_keywords=merged_list("include_keywords", 16),
-        exclude_keywords=merged_list("exclude_keywords", 16), ai_enhanced=ai_enhanced,
+        exclude_keywords=excluded, ai_enhanced=ai_enhanced,
         analysis_reason=reason,
     )
 
@@ -85,10 +91,58 @@ def _request_ai_intent(text: str, settings: dict, api_key: str | None) -> dict:
     return result
 
 
+_CHANNELS = ("校招", "实习", "社招")
+_CHANNEL = re.compile(r"校园招聘|校招|应届|毕业生|实习(?!经验|经历)|社会招聘|社招")
+_EXCLUSION = re.compile(r"不要|排除|不考虑|拒绝|不接受|去掉|移除|不看|不投")
+_OPEN_SIZE = re.compile(
+    r"(?:规模|人数|大小)(?:都)?不限|不限(?:公司)?(?:规模|大小|人数)|"
+    r"(?:小公司|小团队|创业公司|大公司|大厂).{0,6}(?:也(?:可以|能|行)|都行|都可以)|"
+    r"(?:不一定|不必|不要求|不限于|不局限).{0,6}(?:大公司|大厂|小公司)"
+)
+
+
+def _channel_constraints(text: str) -> tuple[list[str], list[str]]:
+    selected, rejected, keywords = set(), set(), []
+    for clause in re.split(r"[，,。；;\n]|(?:但|只)(?=看|找|投|要)", text):
+        negative = _EXCLUSION.search(clause)
+        for match in _CHANNEL.finditer(clause):
+            channel = match[0]
+            if channel not in _CHANNELS:
+                channel = "社招" if channel == "社会招聘" else "校招"
+            removed = negative and (negative.start() < match.start() or
+                                    re.match(r"\s*(?:岗位|职位|生)?(?:去掉|移除|不要|排除)", clause[match.end():]))
+            (rejected if removed else selected).add(channel)
+        if negative:
+            for term in re.split(r"[、和及/]", clause[negative.end():]):
+                term = term.strip(" 吧啊哦了")
+                if term and not _CHANNEL.search(term) and len(term) <= 24:
+                    keywords.append(term)
+    # The target schema uses an allow-list, including for exclusion-only requests.
+    allowed = selected or (set(_CHANNELS) if rejected else set())
+    return [c for c in _CHANNELS if c in allowed - rejected], _dedupe(keywords)
+
+
+def _summary(cities, experiences, candidate_types, job_type, company_sizes):
+    parts = [f"地点：{'、'.join(cities)}" if cities else "地点未限定"]
+    if experiences:
+        parts.append(f"经验：{'、'.join(experiences)}")
+    if candidate_types or job_type:
+        parts.append(f"求职类型：{'、'.join(candidate_types) or job_type}")
+    if company_sizes:
+        parts.append(f"公司规模：{'、'.join(company_sizes)}")
+    return "；".join(parts) + "。请检查后再保存。"
+
+
 def _local_intent(text: str) -> dict:
     lowered = text.lower()
     cities = [city for city in CITY_NAMES if city in text]
     roles = [role for role in ("后端开发", "前端开发", "大模型应用开发", "算法工程师", "数据分析", "产品经理", "测试开发", "运维") if role in text]
+    if re.search(r"agent|智能体", lowered):
+        roles.append("AI Agent开发")
+    if re.search(r"ai\s*测试|ai\s*评测|模型测试", lowered):
+        roles = [r for r in roles if r != "测试开发"] + ["AI测试开发"]
+    if re.search(r"llm应用|rag开发|ai应用", lowered) and "大模型应用开发" not in roles:
+        roles.append("大模型应用开发")
     if "后端" in text and "后端开发" not in roles:
         roles.append("后端开发")
     if "前端" in text and "前端开发" not in roles:
@@ -100,16 +154,14 @@ def _local_intent(text: str) -> dict:
             experiences = [_experience_bucket(int(match.group(1)), int(match.group(2)))]
         elif "不限经验" in text or "经验不限" in text:
             experiences = ["经验不限"]
-    candidate_types: list[str] = []
-    if any(word in text for word in ("校招", "应届", "毕业生")):
-        candidate_types.append("校招")
-    if "实习" in text:
-        candidate_types.append("实习")
-    if "社招" in text:
-        candidate_types.append("社招")
-    job_type = "兼职" if "兼职" in text else "实习" if "实习" in text else "全职" if "全职" in text else None
+    candidate_types, exclude_keywords = _channel_constraints(text)
+    job_type = "实习" if candidate_types == ["实习"] else next(
+        (kind for kind in ("兼职", "全职") if kind in text), None
+    )
     company_sizes: list[str] = []
-    if any(word in text for word in ("大厂", "大公司", "万人以上")):
+    if _OPEN_SIZE.search(text):
+        company_sizes = []
+    elif any(word in text for word in ("大厂", "大公司", "万人以上")):
         company_sizes = ["10000人以上"]
     elif any(word in text for word in ("中型公司", "中等规模")):
         company_sizes = ["100-499人", "500-999人"]
@@ -118,19 +170,14 @@ def _local_intent(text: str) -> dict:
     else:
         company_sizes = [value for value in COMPANY_SIZE_OPTIONS if value in text]
     industries = [name for name in ("互联网", "人工智能", "金融科技", "电商", "游戏", "教育", "医疗", "制造业") if name in text]
+    if "医疗器械" in text:
+        industries = [s for s in industries if s != "医疗"] + ["医疗器械"]
+    if "具身智能" in text:
+        industries.append("具身智能")
     include_keywords = [token for token in ("Python", "Java", "Go", "React", "Vue", "RAG", "Agent", "LLM", "Redis", "MySQL", "Spring Boot") if token.lower() in lowered]
-    exclude_keywords = []
-    for match in re.finditer(r"(?:不要|排除|不考虑|拒绝)([^，。；\n]{1,24})", text):
-        exclude_keywords.extend(re.split(r"[、和及/]", match.group(1)))
-    parts = [f"地点：{'、'.join(cities)}" if cities else "地点未限定"]
-    if experiences:
-        parts.append(f"经验：{'、'.join(experiences)}")
-    if candidate_types or job_type:
-        parts.append(f"求职类型：{'、'.join(candidate_types) or job_type}")
-    if company_sizes:
-        parts.append(f"公司规模：{'、'.join(company_sizes)}")
     return {
-        "summary": "；".join(parts) + "。请检查后再保存。", "roles": roles, "cities": cities,
+        "summary": _summary(cities, experiences, candidate_types, job_type, company_sizes),
+        "roles": roles, "cities": cities,
         "company_sizes": company_sizes, "experience": experiences[0] if experiences else None,
         "experiences": experiences, "candidate_type": candidate_types[0] if candidate_types else None,
         "candidate_types": candidate_types,

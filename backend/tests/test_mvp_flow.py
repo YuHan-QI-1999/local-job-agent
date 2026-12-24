@@ -160,7 +160,8 @@ def test_domestic_career_site_catalog_separates_candidates_from_verified_sites()
     verified = list_career_sites("verified")
     candidates = list_career_sites("candidate")
 
-    assert len(verified) == 13
+    from app.search_agent.career_site_catalog import VERIFIED_CAREER_SITES
+    assert {site.company_name for site in verified} == set(VERIFIED_CAREER_SITES)
     assert len(candidates) >= 40
     assert len(all_sites) == len(verified) + len(candidates)
     assert next(item for item in verified if item.company_name == "蚂蚁集团").supports_detail is True

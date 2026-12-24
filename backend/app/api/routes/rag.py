@@ -11,7 +11,7 @@ router = APIRouter(prefix="/rag", tags=["rag"])
 
 @router.post("/search", response_model=EvidenceSearchResponse)
 def search_evidence(payload: EvidenceSearchRequest) -> EvidenceSearchResponse:
-    return EvidenceSearchResponse(**evidence_search_answer(payload.query, limit=payload.limit))
+    return EvidenceSearchResponse(**evidence_search_answer(payload.query, limit=payload.limit, interviews_only=payload.interviews_only))
 
 
 @router.get("/status", response_model=RagStatusResponse)

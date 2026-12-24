@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from sqlite3 import Connection
 
+from app.search_agent.industries import EXTRA_SITES, PORTALS
+
 
 # Only entries that passed a real list -> unique detail URL -> complete JD run
 # are used by official-site searches.
@@ -78,13 +80,11 @@ DOMESTIC_CAREER_SITE_CANDIDATES = {
     "大华股份": ("https://www.dahuatech.com/about/join.html", *CV_COMPANY_SOURCE),
     "中兴通讯": ("https://job.zte.com.cn/cn/", *CAMPUS_CAREERS_SOURCE),
     "美的集团": ("https://careers.midea.com/schoolOut", *CAMPUS_CAREERS_SOURCE),
-    "小鹏汽车": ("https://www.xiaopeng.com/join.html", *CAMPUS_CAREERS_SOURCE),
     "新华三/H3C": ("https://career.h3c.com/", *CV_COMPANY_SOURCE),
     "同花顺": ("http://job.10jqka.com.cn/", *CV_COMPANY_SOURCE),
     "酷家乐": ("https://www.kujiale.com/pub/hr-recruit/social/index", *CV_COMPANY_SOURCE),
     "多益网络": ("https://sz.duoyi.com/v40/sz-index.html", *CV_COMPANY_SOURCE),
     "欢聚集团": ("https://hr.yy.com/", *CV_COMPANY_SOURCE),
-    "越疆科技": ("https://www.dobot.cn/about/join", *EMBODIED_AI_SOURCE),
     "宇树科技": ("https://www.unitree.com/cn/position/", *EMBODIED_AI_SOURCE),
     "地平线机器人": ("https://www.horizon.auto/about?tp=5", *CAMPUS_CAREERS_SOURCE),
     "爱奇艺": ("https://careers.iqiyi.com/", *CV_COMPANY_SOURCE),
@@ -117,6 +117,12 @@ CAREER_SITE_ALIASES = {
     "得物App": "得物",
 }
 
+
+for name, url in PORTALS.items():
+    DOMESTIC_CAREER_SITE_CANDIDATES.pop(name, None)
+    VERIFIED_CAREER_SITES[name] = (url, None)
+for name, url in EXTRA_SITES.items():
+    DOMESTIC_CAREER_SITE_CANDIDATES[name] = (url, "企业招聘页", url)
 
 OFFICIAL_CAREER_URLS = {name: value[0] for name, value in VERIFIED_CAREER_SITES.items()}
 

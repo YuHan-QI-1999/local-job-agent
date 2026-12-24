@@ -8,6 +8,7 @@ from app.llm.providers import get_provider_preset
 from app.llm.secrets import get_api_key
 from app.resumes.service import get_resume
 from app.settings.model_settings import ensure_default_model_settings
+from app.search_agent.industries import sector_candidates, selected_sectors
 from app.search_agent.career_site_catalog import OFFICIAL_CAREER_URLS, VERIFIED_CAREER_SITES
 
 
@@ -29,6 +30,8 @@ COMPANY_POOLS = {
 }
 
 def propose_companies(target, resume_id: str | None, max_companies: int) -> tuple[list[dict], bool, str | None]:
+    if selected_sectors(target):
+        return _local_candidates(target, max_companies), False, "使用本地行业公司目录，无需调用模型"
     resume = get_resume(resume_id) if resume_id else None
     local = _local_candidates(target, max_companies)
     settings = ensure_default_model_settings()
@@ -115,6 +118,8 @@ def _request_ai_candidates(target, resume, max_companies: int, settings: dict, a
 
 
 def _local_candidates(target, max_companies: int) -> list[dict]:
+    if selected_sectors(target):
+        return sector_candidates(target)[:max_companies]
     text = " ".join([
         target.preference_text or "", target.name, *target.company_preferences,
         *target.industries, *target.company_sizes,

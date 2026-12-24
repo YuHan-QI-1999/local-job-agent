@@ -377,7 +377,7 @@ def generate_browser_assist(application_id: str) -> ApplicationBrowserAssistResp
     application = generate_application_materials(application_id)
     materials = application.materials if isinstance(application.materials, ApplicationMaterials) else None
     job = get_job(application.job_post_id)
-    source_url = application.source_url or job.source_url
+    source_url = job.apply_url or job.detail_url or job.source_url or application.source_url
     manual_steps = [
         "Open the original source link in the browser.",
         "Verify the posting is still active and the company/role match this local record.",

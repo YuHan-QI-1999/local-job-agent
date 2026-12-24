@@ -28,3 +28,5 @@ data/.secrets.json
 !data/snapshots/.gitkeep
 !data/indexes/.gitkeep
 !data/exports/.gitkeep
+
+.checks/

@@ -15,9 +15,14 @@ import threading
 from pathlib import Path
 from html import unescape
 
+from app.search_agent.industries import ENTRY_HOSTS, INTERNSHIP_PORTALS, PORTAL_COMPANY, PORTALS
+from app.connectors.industry_portal import portal_search
+from app.jobs.application_links import vacancy_id
 from app.connectors.base import RawFetchResult, SearchQuery, SearchResult, SourceConnector, SourceRef
 from app.connectors.url import UrlConnector, guess_title, html_to_text, normalize_space, strip_tags
 from app.connectors.http_safety import read_bounded, validate_public_http_url
+from app.jobs.fields import labelled_city, labelled_type
+from app.jobs.relevance import contains_term, title_matches_role
 
 
 DEFAULT_JOB_KEYWORDS = [
@@ -59,6 +64,7 @@ _BROWSER_RENDER_SLOTS = threading.BoundedSemaphore(2)
 
 
 class CompanyCareerConnector(SourceConnector):
+    known_listings: dict[str, str] | None = None
     name = "company_career"
     source_type = "company_career"
     risk_level = "limited_public_pages"
@@ -73,7 +79,7 @@ class CompanyCareerConnector(SourceConnector):
         collection_keywords = [
             str(value).strip() for value in query.filters.get("collection_keywords", []) if str(value).strip()
         ]
-        requested = collection_keywords or roles or [
+        requested = roles or collection_keywords or [
             str(value).strip() for value in query.filters.get("keywords", []) if str(value).strip()
         ]
         keywords = normalize_keywords(requested or [query.keyword])
@@ -81,7 +87,14 @@ class CompanyCareerConnector(SourceConnector):
         results: list[SearchResult] = []
         seen: set[str] = set()
         for start_url in start_urls:
-            api_results = self.search_official_api(start_url, query, max_results)
+            if start_url in PORTALS.values() or start_url in INTERNSHIP_PORTALS.values():
+                api_results = await portal_search(
+                    start_url, requested or [query.keyword], query.filters.get("cities") or
+                    ([query.city] if query.city else []), max_results, max_pages, rate_limit_seconds,
+                    candidate_types=query.filters.get("candidate_types"), known_listings=self.known_listings,
+                )
+            else:
+                api_results = self.search_official_api(start_url, query, max_results)
             if api_results is not None:
                 results.extend(api_results)
                 if len(results) >= max_results:
@@ -99,7 +112,7 @@ class CompanyCareerConnector(SourceConnector):
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
                     html, dynamic_records = self.fetch_rendered_page(
                         page_url, keywords, max_records=max_results,
-                        cities=query.filters.get("cities", []),
+                        cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
                     )
                     rendered_once = True
                     if not html:
@@ -126,7 +139,7 @@ class CompanyCareerConnector(SourceConnector):
                 ):
                     rendered_html, dynamic_records = self.fetch_rendered_page(
                         page_url, keywords, max_records=max_results,
-                        cities=query.filters.get("cities", []),
+                        cities=query.filters.get("cities", []), candidate_types=query.filters.get("candidate_types", []),
                     )
                     html = rendered_html or html
                 dynamic_records = enrich_dynamic_records_from_html(html, dynamic_records)
@@ -190,6 +203,18 @@ class CompanyCareerConnector(SourceConnector):
         return results
 
     async def fetch(self, ref: SourceRef) -> RawFetchResult:
+        company = PORTAL_COMPANY.get(urllib.parse.urlsplit(ref.url or "").hostname)
+        if company and ref.title.startswith(f"公司：{company}\n"):
+            lines = ref.title.splitlines()
+            if len(lines) < 3 or lines[2] != f"职位 ID：{vacancy_id(ref.url)}":
+                raise ValueError("招聘列表与详情编号不一致")
+            result = RawFetchResult(
+                title=lines[1].strip(), text=ref.title, source_url=ref.url, source_type=self.source_type,
+                item_type="job_post", metadata={"connector": self.name, "official_job": True},
+                raw_content=ref.title, raw_content_type="text/plain",
+            )
+            validate_job_detail(result, ref)
+            return result
         api_result = self.fetch_official_api(ref.url)
         if api_result is not None:
             return api_result
@@ -221,7 +246,7 @@ class CompanyCareerConnector(SourceConnector):
             pass
 
         rendered, rendered_records = self.fetch_rendered_page(ref.url)
-        expected_id = next((part for part in reversed(urllib.parse.urlparse(ref.url).path.split("/")) if part), "")
+        expected_id = vacancy_id(ref.url) or next((part for part in reversed(urllib.parse.urlparse(ref.url).path.split("/")) if part), "")
         for record in rendered_records:
             if expected_id and str(record.get("job_id") or "") != expected_id:
                 continue
@@ -254,7 +279,7 @@ class CompanyCareerConnector(SourceConnector):
         # not in expensive full-site searches.
         target_roles = _dedupe_text([*query.filters.get("roles", []), keyword]) or [keyword]
         collection_roles = _dedupe_text(query.filters.get("collection_keywords", []))
-        roles = (collection_roles or target_roles)[:4]
+        roles = _dedupe_text([*target_roles, *collection_roles])[:4]
         rank_roles = target_roles[:8]
         candidate_limit = min(200, max(100, max_results * 2))
         if host == "join.qq.com":
@@ -721,7 +746,7 @@ class CompanyCareerConnector(SourceConnector):
 
     def fetch_rendered_page(
         self, url: str, keywords: list[str] | None = None, *, max_records: int = 100,
-        cities: list[str] | None = None,
+        cities: list[str] | None = None, candidate_types: list[str] | None = None,
     ) -> tuple[str, list[dict]]:
         """Render a page and capture job records returned by its public JSON APIs."""
         validate_public_http_url(url)
@@ -732,7 +757,10 @@ class CompanyCareerConnector(SourceConnector):
                     completed = subprocess.run(
                         [sys.executable, "-m", "app.connectors.career_browser_worker", url, str(output_path),
                          json.dumps((keywords or [])[:8], ensure_ascii=False),
-                         json.dumps({"max_records": min(200, max(1, max_records)), "cities": cities or []}, ensure_ascii=False)],
+                         json.dumps({
+                             "max_records": min(200, max(1, max_records)), "cities": cities or [],
+                             "candidate_types": candidate_types or [],
+                         }, ensure_ascii=False)],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False,
                     )
                     if completed.returncode == 0 and output_path.exists():
@@ -993,7 +1021,10 @@ def dynamic_record_fit_score(
     wanted_cities = [str(value).strip() for value in [*(cities or []), city or ""] if str(value).strip()]
     wanted_types = " ".join(str(value) for value in candidate_types or [])
     score = 0
-    if any(_title_matches_keyword(str(record.get("title") or ""), role) for role in roles):
+    title = str(record.get("title") or "")
+    if any(title_matches_role(title, role) for role in roles):
+        score += 150
+    elif any(_title_matches_keyword(title, role) for role in roles):
         score += 40
     if wanted_cities:
         if any(value.lower() in text for value in wanted_cities):
@@ -1022,14 +1053,16 @@ def dynamic_record_in_scope(
     if _is_technical_direction(target_roles or []) and _is_non_technical_title(str(record.get("title") or "")):
         return False
     wanted_cities = [str(value).strip().lower() for value in cities or [] if str(value).strip()]
-    location_match = re.search(r"工作地点[：:]\s*([^\n]+)", str(record.get("text") or ""))
-    if wanted_cities and location_match:
-        location = location_match.group(1).lower()
+    location = labelled_city(str(record.get("text") or ""))
+    if wanted_cities and location:
+        location = location.lower()
         if not any(city in location for city in wanted_cities):
             return False
     wanted_types = " ".join(str(value) for value in candidate_types or [])
     student_only = any(token in wanted_types for token in ("校招", "应届", "实习")) and "社招" not in wanted_types
     if student_only:
+        if labelled_type(text) in {"社会招聘", "社招"}:
+            return False
         student_signal = any(token in text for token in ("实习", "校招", "应届", "校园招聘", "/campus/", "届毕业"))
         social_signal = any(token in text for token in (
             "社会招聘", "社招", "/experienced/", "/social/", "/off-campus",
@@ -1137,7 +1170,16 @@ def preferred_search_urls(start_urls: list[str], keywords: list[str], candidate_
     for start_url in start_urls:
         parsed = urllib.parse.urlparse(start_url)
         host = (parsed.hostname or "").lower()
-        if host == "careers.tencent.com" and student_search:
+        company = PORTAL_COMPANY.get(host)
+        if company in INTERNSHIP_PORTALS and start_url in (PORTALS[company], INTERNSHIP_PORTALS[company]):
+            # Also route old saved internship URLs to the campus list for graduate searches.
+            if any(token in candidate_text for token in ("校招", "应届", "校园", "campus", "graduate")):
+                resolved.append(PORTALS[company])
+            elif "实习" not in candidate_text:
+                resolved.append(start_url)
+            if "实习" in candidate_text:
+                resolved.append(INTERNSHIP_PORTALS[company])
+        elif host == "careers.tencent.com" and student_search:
             resolved.append("https://join.qq.com/")
         elif host == "join.qq.com" and student_search:
             resolved.append("https://join.qq.com/")
@@ -1185,7 +1227,10 @@ def preferred_search_urls(start_urls: list[str], keywords: list[str], candidate_
 def dynamic_record_matches(record: dict, keywords: list[str]) -> bool:
     haystack = normalize_space(f"{record.get('title', '')} {record.get('text', '')}").lower()
     meaningful = [keyword.lower() for keyword in keywords if len(keyword.strip()) >= 2]
-    return not meaningful or any(keyword in haystack for keyword in meaningful)
+    return not meaningful or any(
+        title_matches_role(str(record.get("title") or ""), keyword) or contains_term(haystack, keyword)
+        for keyword in meaningful
+    )
 
 
 def _split_vivo_job_desc(value: str) -> tuple[str, str]:
@@ -1197,7 +1242,7 @@ def _split_vivo_job_desc(value: str) -> tuple[str, str]:
 
 def remove_fragment(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
-    return urllib.parse.urlunparse(parsed._replace(fragment=""))
+    return url if parsed.fragment.startswith(("/", "!/")) else urllib.parse.urlunparse(parsed._replace(fragment=""))
 
 
 def same_origin(left: str, right: str) -> bool:
@@ -1216,6 +1261,8 @@ def allowed_company_url(start_url: str, candidate_url: str) -> bool:
         return False
     if start_host == candidate_host:
         return True
+    if candidate_host in PORTAL_COMPANY or start_host in PORTAL_COMPANY:
+        return candidate.scheme == "https" and ENTRY_HOSTS.get(start_host) == PORTAL_COMPANY.get(candidate_host, "")
     if registrable_domain(start_host) != registrable_domain(candidate_host):
         return False
     changed_labels = set(candidate_host.split(".")) - set(start_host.split("."))
@@ -1262,7 +1309,7 @@ def looks_like_job_link(url: str, title: str, keywords: list[str]) -> bool:
     default_terms = {keyword.lower() for keyword in DEFAULT_JOB_KEYWORDS}
     specific_keywords = [keyword for keyword in keywords if keyword not in default_terms]
     user_signal = any(
-        keyword in haystack or _title_matches_keyword(title, keyword)
+        contains_term(haystack, keyword) or _title_matches_keyword(title, keyword)
         for keyword in specific_keywords
     )
     title_text = normalize_space(title).lower()
@@ -1366,9 +1413,9 @@ def _title_matches_keyword(title: str, keyword: str) -> bool:
     keyword_text = keyword.strip().lower()
     if not keyword_text:
         return True
-    if keyword_text in title_text:
+    if title_matches_role(title_text, keyword_text):
         return True
-    if "后端" in keyword_text and any(token in title_text for token in (
+    if "后端" in keyword_text and any(contains_term(title_text, token) for token in (
         "后端", "后台", "服务端", "全栈", "java", "golang", "python", "node.js", "server",
     )) and any(token in title_text for token in ("开发", "研发", "工程师", "架构", "developer", "engineer")):
         return True
@@ -1386,7 +1433,7 @@ def _title_matches_keyword(title: str, keyword: str) -> bool:
     role_signal = any(token in title_text for token in (
         "开发", "研发", "工程师", "架构", "实习生", "专家", "developer", "engineer",
     ))
-    return role_signal and any(term in title_text for term in dict.fromkeys(shortened_terms))
+    return role_signal and any(contains_term(title_text, term) for term in dict.fromkeys(shortened_terms))
 
 
 def _dedupe_text(values) -> list[str]:
@@ -1430,8 +1477,8 @@ def _rank_official_results(
         value = 0.0
         for index, role in enumerate(roles):
             role_text = role.lower().strip()
-            if role_text and role_text in title:
-                value = max(value, 100 - index * 6)
+            if role_text and title_matches_role(title, role_text):
+                value = max(value, 160 - index * 6)
             elif _title_matches_keyword(title, role_text):
                 value = max(value, 78 - index * 6)
         if any(token in title for token in ("产品经理", "运营", "销售", "设计师")):

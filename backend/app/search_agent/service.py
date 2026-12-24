@@ -32,9 +32,11 @@ from app.schemas.search_agent import (
     TargetCompanyResponse,
     TargetCompanyUpsert,
 )
+from app.search_agent.industries import PORTALS, selected_sectors
 from app.search_agent.company_discovery import VERIFIED_CAREER_SITES, propose_companies
 from app.search_agent.career_site_catalog import CAREER_SITE_ALIASES
 from app.jobs.service import list_jobs
+from app.jobs.application_links import fresh, listing_url, official_identity
 from app.resumes.service import get_resume
 from app.search_agent.repository import SearchAgentRepository
 from app.storage.hash import short_hash
@@ -215,16 +217,17 @@ def list_career_sites(status: str | None = None) -> list[CareerSiteRegistryItem]
     ) for row in rows]
 
 
-def discover_companies(payload: CompanyDiscoveryRequest) -> CompanyDiscoveryResponse:
+def discover_companies(payload: CompanyDiscoveryRequest, *, build_plan: bool = True) -> CompanyDiscoveryResponse:
     target = get_target(payload.target_id)
     _ensure_career_site_registry()
     # Re-running discovery replaces the previous run for this direction.  This
     # also clears browser tasks left behind by partial/failed older plans.
-    _supersede_target_search_work(target.id)
+    if build_plan:
+        _supersede_target_search_work(target.id)
     candidates, ai_enhanced, analysis_reason = propose_companies(target, payload.resume_id, payload.max_companies)
     registry_entries = _domestic_registry_entries()
     candidates = _recommendable_company_candidates(
-        candidates, registry_entries, payload.max_companies,
+        candidates, registry_entries, payload.max_companies, allow_backfill=not selected_sectors(target),
     )
     repo.execute("UPDATE target_companies SET enabled=0, updated_at=? WHERE target_id=?", (utc_now(), target.id))
     companies: list[TargetCompanyResponse] = []
@@ -265,13 +268,13 @@ def discover_companies(payload: CompanyDiscoveryRequest) -> CompanyDiscoveryResp
         company_ids=[company.id for company in companies],
         include_public_search=False,
         search_base_url=payload.search_base_url,
-        max_results_per_step=max(10, payload.jobs_per_company * 2),
-        max_pages_per_company=max(3, min(4, payload.jobs_per_company)),
+        max_results_per_step=min(100, max(10, payload.jobs_per_company * 2)),
+        max_pages_per_company=max(3, min(8 if selected_sectors(target) else 4, payload.jobs_per_company)),
         # Collection and presentation are separate: every in-scope official
         # job is stored; the recommendation endpoint decides what to display.
         max_jobs_per_company=payload.jobs_per_company,
         rate_limit_seconds=0.2,
-    )) if companies else None
+    )) if companies and build_plan else None
     return CompanyDiscoveryResponse(
         target_id=target.id, companies=companies, plan_id=plan.id if plan else None,
         ai_enhanced=ai_enhanced, analysis_reason=analysis_reason,
@@ -436,6 +439,12 @@ def create_daily_search_run(payload: DailySearchRunCreateRequest) -> DailySearch
         "SELECT id FROM target_companies WHERE target_id=? AND enabled=1 ORDER BY fit_score DESC",
         (target.id,),
     )]
+    if not company_ids and selected_sectors(target) and not repo.fetch_one(
+        "SELECT 1 FROM target_companies WHERE target_id=? LIMIT 1", (target.id,)
+    ):
+        # A fresh library must reach the industry collectors on the first daily run.
+        discovered = discover_companies(CompanyDiscoveryRequest(target_id=target.id), build_plan=False)
+        company_ids = [c.id for c in discovered.companies if c.career_url]
     connectors = (
         payload.platform_connectors or [item.connector_id for item in PLATFORM_CAPABILITIES]
     ) if payload.include_platform_search else []
@@ -678,6 +687,14 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
         )
     if step.connector_id == "company_career":
         connector = CompanyCareerConnector()
+        if query.get("company_name") in PORTALS:
+            # Reconcile changes even when the updated listing no longer matches our city.
+            connector.known_listings = {
+                row["source_url"]: short_hash(row["description"].strip()) for row in repo.fetch_all(
+                    "SELECT source_url, description FROM job_posts WHERE company_name_raw=? AND source_url IS NOT NULL",
+                    (query["company_name"],),
+                )
+            }
         search_query = SearchQuery(keyword=" ".join(query.get("keywords", [])), filters=query)
     elif step.connector_id == "web_job_search":
         connector = WebJobSearchConnector()
@@ -685,7 +702,8 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
     else:
         raise ValueError(f"unsupported executable connector: {step.connector_id}")
     results = asyncio.run(connector.search(search_query))
-    if step.connector_id == "company_career" and not results and query.get("company_name"):
+    if (step.connector_id == "company_career" and not results and query.get("company_name")
+            and query["company_name"] not in PORTALS):
         registry_row = repo.fetch_one(
             "SELECT status FROM career_site_registry WHERE company_name=?",
             (str(query["company_name"]),),
@@ -759,18 +777,27 @@ def _execute_step(plan_id: str, step: SearchPlanStepResponse) -> None:
     elif step.connector_id == "web_job_search" and query.get("purpose") == "discover_jobs":
         results = [result for result in results if _looks_like_job_search_result(result, query)]
     items = [(result.url, result.title) for result in results if result.url]
+    if step.connector_id == "company_career":
+        # The same vacancy can occur in multiple terms or with tracking parameters.
+        distinct = {}
+        for url, title in items:
+            url = listing_url(url)
+            key = official_identity(url, query.get("company_name")) or url
+            distinct.setdefault(key, (url, title))
+        items = list(distinct.values())
     discovered_count = len(items)
     if step.connector_id == "company_career" and not query.get("refresh_existing", True) and items:
         urls = [url for url, _title in items]
         placeholders = ",".join("?" for _ in urls)
         existing_rows = repo.fetch_all(
-            f"""SELECT source_url, city, job_type, experience, description
+            f"""SELECT source_url, city, job_type, experience, description, detail_fetched_at
                 FROM job_posts WHERE source_url IN ({placeholders})""",
             tuple(urls),
         )
+        listing = dict(items)
         existing_urls = {
             str(row["source_url"]) for row in existing_rows
-            if _existing_job_is_reusable(row, query)
+            if _existing_job_is_reusable(row, query, listing[row["source_url"]])
         }
         if existing_urls:
             seen_at = utc_now()
@@ -974,7 +1001,7 @@ def _registry_entry(name: str, entries: dict[str, dict]) -> dict | None:
 def _recommendable_company_candidates(
     candidates: list[dict],
     registry_entries: dict[str, dict],
-    max_companies: int,
+    max_companies: int, *, allow_backfill: bool = True,
 ) -> list[dict]:
     """Return verified collectors first, then known company-owned websites.
 
@@ -993,6 +1020,9 @@ def _recommendable_company_candidates(
             continue
         (verified if entry["status"] == "verified" else website_only).append(candidate)
         seen.add(name)
+
+    if not allow_backfill:
+        return [*verified, *website_only][:max_companies]
 
     # A broad preference should always expose all proven collectors before
     # adding fallback companies that were not part of the tailored proposal.
@@ -1064,8 +1094,14 @@ def _looks_like_job_search_result(result, query: dict) -> bool:
     return not role_terms or any(term in text for term in role_terms)
 
 
-def _existing_job_is_reusable(row, query: dict) -> bool:
-    """Incomplete legacy rows get one corrective detail refresh."""
+def _existing_job_is_reusable(row, query: dict, incoming: str = "") -> bool:
+    """Compare complete inline JDs. Periodically re-fetch summary-only sources."""
+    if incoming:
+        if "岗位职责" in incoming or "职位描述" in incoming or "任职要求" in incoming:
+            if incoming.strip() != (row["description"] or "").strip():
+                return False
+        elif not fresh(row["detail_fetched_at"], minutes=24 * 60):
+            return False
     if query.get("cities") and not row["city"]:
         return False
     experience = str(row["experience"] or "")

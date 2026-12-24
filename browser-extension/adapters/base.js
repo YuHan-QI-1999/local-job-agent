@@ -27,6 +27,16 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
     return null;
   }
 
+  acceptsHost(host) {
+    return host === location.hostname;
+  }
+
+  sourceUrl(raw) {
+    const url = new URL(raw, location.href);
+    if (!/^#!?\//.test(url.hash)) url.hash = "";
+    return url.href;
+  }
+
   collectJobLinks() {
     return this.collectJobCandidates().map((item) => item.url);
   }
@@ -40,8 +50,8 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
         if (!raw) continue;
         try {
           const url = new URL(raw, location.href);
-          if (url.hostname === location.hostname && this.isDetailUrl(url.href)) {
-            url.hash = "";
+          if (this.acceptsHost(url.hostname) && this.isDetailUrl(url.href)) {
+            url.href = this.sourceUrl(url.href);
             candidates.add(url.href);
             const card = anchor.closest("article,li,[class*='card'],[class*='item'],[class*='position'],[class*='job']") || anchor;
             details.set(url.href, {
@@ -57,8 +67,8 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
     }
     if (!candidates.size) {
       for (const anchor of document.querySelectorAll("a[href]")) {
-        if (this.isDetailUrl(anchor.href)) {
-          const url = anchor.href.split("#")[0];
+        if (this.acceptsHost(anchor.hostname) && this.isDetailUrl(anchor.href)) {
+          const url = this.sourceUrl(anchor.href);
           candidates.add(url);
           details.set(url, { url, title: (anchor.textContent || "").replace(/\s+/g, " ").trim(), snippet: "" });
         }
@@ -81,7 +91,7 @@ globalThis.LocalJobAdapterBase = class LocalJobAdapterBase {
     snapshot.querySelectorAll("textarea").forEach((element) => { element.textContent = "[redacted]"; });
     const safeTitle = (document.title || "Job snapshot").replace(/[&<>\"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[character]));
     return {
-      source_url: location.href.split("#")[0],
+      source_url: this.sourceUrl(location.href),
       title: heading || document.title || `${this.platform} job`,
       text,
       html: `<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title></head><body>${snapshot.outerHTML}</body></html>`,

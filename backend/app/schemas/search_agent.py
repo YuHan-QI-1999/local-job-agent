@@ -93,7 +93,7 @@ class CareerSiteRegistryItem(BaseModel):
 class CompanyDiscoveryRequest(BaseModel):
     target_id: str
     resume_id: str | None = None
-    max_companies: int = Field(default=20, ge=1, le=50)
+    max_companies: int = Field(default=50, ge=1, le=50)
     jobs_per_company: int = Field(default=100, ge=1, le=200)
     search_base_url: str | None = None
     execute_immediately: bool = True

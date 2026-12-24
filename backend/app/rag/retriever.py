@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 
 from app.db.session import get_connection
 from app.rag.embeddings import EmbeddingProviderError, cosine_similarity, embed_text_with_config, vector_from_json
@@ -28,22 +29,56 @@ class RetrievalHit:
     retriever: str = "lexical"
 
 
+_QUESTION_WORDS = re.compile(r"请问|如何|怎么|什么是|是什么|哪些|为什么|能否|介绍一下|讲一下|谈谈|一下")
+_TECH_TERM = re.compile(r"[a-z0-9_]+(?:[.-][a-z0-9_]+)*(?:\+\+|#)?", re.I)
+
+
 def tokenize(text: str) -> set[str]:
-    tokens = set(re.findall(r"[A-Za-z0-9_#+.-]+", text.lower()))
-    # Overlapping pairs let Chinese questions match phrases inside longer
-    # sentences without adding a tokenizer/model dependency.
+    tokens = set(_TECH_TERM.findall(text.lower()))
     for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", text):
         tokens.update(phrase[index:index + 2] for index in range(len(phrase) - 1))
-    return {token for token in tokens if len(token.strip()) >= 2}
+    return {token for token in tokens if len(token) >= 2}
+
+
+def _query_terms(query: str) -> tuple[set[str], list[str]]:
+    query = _QUESTION_WORDS.sub(" ", query.lower())
+    return tokenize(query), re.findall(r"[\u4e00-\u9fff]{3,}", query)
+
+
+def _relevance(weights: dict[str, float], phrases: list[str], text: str, body: set[str], title: set[str]) -> float:
+    # Score query coverage, not the proportion of a long JD occupied by the query.
+    matched = weights.keys() & (body | title)
+    if not matched:
+        return 0.0
+    coverage = sum(weights[word] for word in matched) / sum(weights.values())
+    if len(weights) >= 4 and len(matched) == 1 and coverage < 0.35:
+        return 0.0
+    exact = sum(phrase in text for phrase in phrases) / len(phrases) if phrases else 1.0
+    title_share = len(matched & title) / len(weights)
+    # Title-only matches should never outrank a passage answering the question.
+    body_share = len(matched & body) / len(matched)
+    return coverage * (0.35 + 0.4 * body_share + 0.15 * exact + 0.1 * title_share)
 
 
 def lexical_score(query: str, text: str) -> float:
-    query_tokens = tokenize(query)
-    text_tokens = tokenize(text)
-    if not query_tokens or not text_tokens:
-        return 0.0
-    overlap = len(query_tokens & text_tokens)
-    return overlap / math.sqrt(len(query_tokens) * len(text_tokens))
+    terms, phrases = _query_terms(query)
+    return _relevance(dict.fromkeys(terms, 1.0), phrases, text, tokenize(text), set())
+
+
+def matching_excerpt(query: str, text: str, size: int = 220) -> str:
+    """Center the preview on the densest matching passage, including in long chunks."""
+    text = " ".join(text.split())
+    if len(text) <= size:
+        return text
+    terms, phrases = _query_terms(query)
+    starts = range(0, len(text), size // 2)
+
+    def strength(start: int):
+        window = text[start:start + size].lower()
+        return len(terms & tokenize(window)) + sum(phrase in window for phrase in phrases)
+
+    start = min(max(starts, key=strength), len(text) - size)
+    return ("…" if start else "") + text[start:start + size] + ("…" if start + size < len(text) else "")
 
 
 class RetrieverAdapter:
@@ -101,7 +136,12 @@ def retrieve(query: str, limit: int = 5, retriever: str = "lexical", min_score: 
     return get_retriever(retriever).retrieve(query, limit=limit, min_score=min_score)
 
 
-def lexical_retrieve(query: str, limit: int = 5, min_score: float = 0) -> list[RetrievalHit]:
+def lexical_retrieve(
+    query: str, limit: int = 5, min_score: float = 0, *, item_type: str | None = None,
+) -> list[RetrievalHit]:
+    terms, phrases = _query_terms(query)
+    if not terms:
+        return []
     conn = get_connection()
     try:
         rows = conn.execute(
@@ -120,31 +160,27 @@ def lexical_retrieve(query: str, limit: int = 5, min_score: float = 0) -> list[R
             JOIN evidence_items ei ON ei.id = ec.evidence_item_id
             JOIN raw_artifacts ra ON ra.id = ei.artifact_id
             LEFT JOIN source_snapshots ss ON ss.artifact_id = ra.id
-            """
+            WHERE (? IS NULL OR ei.item_type = ?)
+            ORDER BY ec.id
+            """, (item_type, item_type)
         ).fetchall()
     finally:
         conn.close()
 
-    hits: list[RetrievalHit] = []
+    candidates = []
+    frequencies = Counter()
     for row in rows:
-        score = lexical_score(query, row["chunk_text"])
-        if score <= 0 or score < min_score:
-            continue
-        hits.append(
-            RetrievalHit(
-                text=row["chunk_text"],
-                citation=Citation(
-                    evidence_item_id=row["evidence_item_id"],
-                    artifact_id=row["artifact_id"],
-                    title=row["title"],
-                    source_url=row["source_url"],
-                    snapshot_path=row["snapshot_path"],
-                    chunk_id=row["chunk_id"],
-                    score=round(score, 4),
-                    credibility=row["credibility_user"] if row["credibility_user"] is not None else row["credibility_base"],
-                ),
-            )
-        )
+        body = tokenize(row["chunk_text"]) & terms
+        title = tokenize(row["title"]) & terms
+        if body or title:
+            frequencies.update(body | title)
+            candidates.append((row, body, title))
+    weights = {term: 1 + math.log((len(rows) + 1) / (frequencies[term] + 1)) for term in terms}
+    hits = []
+    for row, body, title in candidates:
+        score = _relevance(weights, phrases, f"{row['title']} {row['chunk_text']}", body, title)
+        if score > 0 and score >= min_score:
+            hits.append(_row_to_hit(row, round(score, 4), "lexical"))
     return sorted(hits, key=lambda hit: hit.citation.score, reverse=True)[:limit]
 
 
@@ -183,6 +219,9 @@ def vector_retrieve(query: str, limit: int = 5, min_score: float = 0) -> list[Re
 
     hits: list[RetrievalHit] = []
     for row in rows:
+        # A collision in a small local hash vector is not semantic evidence.
+        if config.provider == "local_hash" and not lexical_score(query, row["chunk_text"]):
+            continue
         score = cosine_similarity(query_vector, vector_from_json(row["vector_json"]))
         if score <= 0 or score < min_score:
             continue
@@ -194,28 +233,20 @@ def hybrid_retrieve(query: str, limit: int = 5, min_score: float = 0) -> list[Re
     candidates: dict[str, tuple[str, Citation, float, float]] = {}
     for hit in lexical_retrieve(query, limit=limit * 4, min_score=0):
         candidates[hit.citation.chunk_id] = (hit.text, hit.citation, hit.citation.score, 0.0)
-    for hit in vector_retrieve(query, limit=limit * 4, min_score=0):
+    vector_hits = vector_retrieve(query, limit=limit * 4, min_score=0)
+    for hit in vector_hits:
         text, citation, lexical, _vector = candidates.get(hit.citation.chunk_id, (hit.text, hit.citation, 0.0, 0.0))
         candidates[hit.citation.chunk_id] = (text, citation, lexical, hit.citation.score)
 
     hits: list[RetrievalHit] = []
     for text, citation, lexical, vector in candidates.values():
-        score = round((0.55 * lexical) + (0.45 * vector), 4)
+        score = round((0.65 * lexical) + (0.35 * vector), 4) if vector_hits else lexical
         if score <= 0 or score < min_score:
             continue
         hits.append(
             RetrievalHit(
                 text=text,
-                citation=Citation(
-                    evidence_item_id=citation.evidence_item_id,
-                    artifact_id=citation.artifact_id,
-                    title=citation.title,
-                    source_url=citation.source_url,
-                    snapshot_path=citation.snapshot_path,
-                    chunk_id=citation.chunk_id,
-                    score=score,
-                    credibility=citation.credibility,
-                ),
+                citation=replace(citation, score=score),
                 retriever="hybrid",
             )
         )

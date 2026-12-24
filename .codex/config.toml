@@ -1,0 +1,4 @@
+[mcp_servers.local_job_agent]
+command = "./.venv/bin/python"
+args = ["-m", "app.mcp_server"]
+cwd = "backend"

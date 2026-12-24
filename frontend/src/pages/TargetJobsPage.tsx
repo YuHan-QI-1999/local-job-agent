@@ -1,3 +1,4 @@
+import ApplicationLinks, { ApplicationLinkData, CheckLink, ConfirmLink } from "../components/ApplicationLinks";
 import React, { useState } from "react";
 
 type Resume = { id: string; name: string };
@@ -10,7 +11,7 @@ type TargetJob = {
   status: string;
   priority: number;
   notes?: string | null;
-  job: { title: string; company_name_raw?: string | null; city?: string | null; salary_text?: string | null; skills?: string[]; source_url?: string | null };
+  job: ApplicationLinkData & { title: string; company_name_raw?: string | null; city?: string | null; salary_text?: string | null; skills?: string[]; source_url?: string | null };
   resume?: { id: string; name: string } | null;
   match_score?: number | null;
   interview_count: number;
@@ -48,6 +49,8 @@ type Workspace = {
 };
 
 type Props = {
+  onCheck: CheckLink;
+  onConfirm: ConfirmLink;
   targets: TargetJob[];
   resumes: Resume[];
   activeId: string;
@@ -75,7 +78,7 @@ type Props = {
 };
 
 const statusCopy: Record<string, string> = {
-  considering: "正在考虑", preparing: "准备中", ready: "可以投递", applied: "已投递",
+  considering: "正在考虑", preparing: "准备中", ready: "材料就绪", applied: "已投递",
   interviewing: "面试中", offer: "已获 Offer", rejected: "已结束", archived: "已归档",
 };
 const tierCopy: Record<string, string> = {
@@ -114,7 +117,7 @@ export function TargetJobsPage(props: Props) {
         <div className="dossier-controls">
           <label>使用简历<select value={target.resume_id || ""} onChange={(event: any) => props.onResume(event.target.value)}><option value="">选择简历</option>{props.resumes.map((resume) => <option value={resume.id} key={resume.id}>{resume.name}</option>)}</select></label>
           <label>岗位状态<select value={target.status} onChange={(event: any) => props.onStatus(event.target.value)}>{Object.entries(statusCopy).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
-          {target.job.source_url && <a className="source-pill" href={target.job.source_url} target="_blank" rel="noreferrer">查看原岗位 ↗</a>}
+          <ApplicationLinks job={target.job} onConfirm={props.onConfirm} onCheck={props.onCheck} />
         </div>
       </header>
 

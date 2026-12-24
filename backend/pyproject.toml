@@ -13,6 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
+local-job-agent-mcp = "app.mcp_server:main"
 local-job-agent-worker = "app.tasks.worker:main"
 
 [tool.setuptools.packages.find]
@@ -20,6 +21,7 @@ include = ["app*"]
 exclude = ["data*", "tests*"]
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.12,<2"]
 pdf = [
   "pypdf>=5.0.0",
 ]

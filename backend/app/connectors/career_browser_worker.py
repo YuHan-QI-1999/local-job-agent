@@ -8,7 +8,10 @@ from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.connectors.company_career import allowed_company_url, extract_dynamic_job_records
+from app.connectors.company_career import (
+    allowed_company_url, dynamic_record_fit_score, dynamic_record_in_scope,
+    dynamic_record_matches, extract_dynamic_job_records,
+)
 from app.connectors.http_safety import validate_public_http_url
 
 
@@ -255,17 +258,24 @@ async def render(url: str, keywords: list[str] | None = None, options: dict | No
             visible_section = f'<section data-lja-visible-text="1">{escape(visible_text[:200_000])}</section>'
             html = html.replace("</body>", f"{visible_section}</body>", 1)
         await browser.close()
-    if wanted_cities:
-        # JSON list APIs often return many cities in one response.  Preserve
-        # target-city records before applying the catalog budget; otherwise a
-        # Shanghai job on item 14 disappears when max_records is 10.
-        records.sort(
-            key=lambda record: any(
-                city.lower() in str(record.get("text") or "").lower() for city in wanted_cities
-            ),
-            reverse=True,
+    selected = prioritize_records(records, keywords or [], wanted_cities, options.get("candidate_types", []), max_records)
+    return {"html": html, "records": selected}
+
+
+def prioritize_records(records, keywords, cities, candidate_types, limit):
+    # Initial unfiltered responses can arrive before the search response. Rank
+    # both sets before truncating so those first records cannot fill the budget.
+    if not (cities or keywords or candidate_types):
+        return records[:limit]
+
+    def priority(record):
+        return (
+            dynamic_record_in_scope(record, cities, candidate_types, keywords),
+            dynamic_record_matches(record, keywords),
+            dynamic_record_fit_score(record, keywords, cities=cities, candidate_types=candidate_types),
         )
-    return {"html": html, "records": records[:max_records]}
+
+    return sorted(records, key=priority, reverse=True)[:limit]
 
 
 def main() -> None:

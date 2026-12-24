@@ -4,6 +4,9 @@ import json
 import re
 from dataclasses import dataclass, field
 
+from app.jobs.fields import extract_city, recruitment
+from app.jobs.relevance import contains_term
+
 
 SKILL_KEYWORDS = [
     "Python",
@@ -81,12 +84,7 @@ class ParsedJob:
 
 
 def extract_skills(text: str) -> list[str]:
-    found: list[str] = []
-    lowered = text.lower()
-    for skill in SKILL_KEYWORDS:
-        if skill.lower() in lowered and skill not in found:
-            found.append(skill)
-    return found
+    return [skill for skill in SKILL_KEYWORDS if contains_term(text, skill)]
 
 
 def split_bullets(section: str) -> list[str]:
@@ -121,6 +119,9 @@ def first_match(text: str, patterns: list[str]) -> str | None:
 
 
 def extract_company_name(text: str) -> str | None:
+    explicit = re.match(r"^公司[：:]\s*([^\n|｜]{2,48})", text)
+    if explicit:
+        return explicit[1].strip()
     for company in KNOWN_COMPANIES:
         if company in text:
             return company
@@ -154,17 +155,19 @@ def parse_job_text(text: str, fallback_title: str = "Untitled Job") -> ParsedJob
             break
 
     salary = first_match(text, [r"\d{1,3}\s*[-~]\s*\d{1,3}\s*[kK]", r"\d{4,6}\s*[-~]\s*\d{4,6}"])
-    education = first_match(text, ["博士", "硕士", "本科", "大专", "学历不限"])
+    education = first_match(text, [
+        r"学历不限", *(level + r"(?!\s*(?:优先|更佳))" for level in ("大专", "本科", "硕士", "博士")),
+    ])
     # Keep graduation/calendar years such as “2026年9月” out of work
     # experience.  Real experience ranges in job descriptions are normally
     # one or two digits.
     experience = first_match(text, [
         r"(?<!\d)\d{1,2}\s*[-~至]\s*\d{1,2}\s*年",
-        r"(?<!\d)\d{1,2}\s*年(?:以上)?",
+        r"(?<!\d)\d{1,2}\s*年(?:及?以上)?",
         "经验不限", "应届",
     ])
-    job_type = first_match(text, ["实习生", "实习", "校园招聘", "校招", "应届生", "社会招聘", "社招", "全职", "兼职"])
-    city = first_match(text, ["北京", "上海", "深圳", "广州", "杭州", "成都", "南京", "武汉", "西安", "苏州", "长沙", "厦门", "重庆", "天津", "郑州"])
+    job_type = recruitment(title, text).label
+    city = extract_city(text)
 
     all_headings = [
         "岗位职责",

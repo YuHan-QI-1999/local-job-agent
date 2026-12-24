@@ -4,7 +4,10 @@ import json
 import uuid
 from app.db.session import get_connection
 from app.evidence.service import delete_evidence, get_evidence_item, utc_now
-from app.jobs.parser import extract_company_name, list_to_json, parse_job_text
+from app.jobs.application_links import fresh, listing_url, official_identity, vacancy_id
+from app.jobs.fields import labelled_city, recruitment
+from app.jobs.parser import SKILL_KEYWORDS, extract_company_name, list_to_json, parse_job_text
+from app.jobs.relevance import contains_term, title_matches_role
 from app.schemas.jobs import JobClearResponse, JobPostResponse, JobPostVersionResponse
 from app.storage.hash import sha256_text, short_hash
 
@@ -14,14 +17,26 @@ def parse_evidence_as_job(evidence_id: str) -> JobPostResponse:
     parsed = parse_job_text(evidence.body_text, fallback_title=evidence.title)
     now = utc_now()
     content_hash = sha256_text(evidence.body_text)
-    job_id = resolve_job_id(evidence.source_url, content_hash, parsed.title)
+    url = listing_url(evidence.source_url) if evidence.source_url else None
+    identity = official_identity(url, parsed.company_name_raw)
+    job_id = resolve_job_id(url, content_hash, parsed.title)
 
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute("SELECT * FROM job_posts WHERE id = ?", (job_id,)).fetchone()
         if existing is None and evidence.source_url:
             existing = conn.execute("SELECT * FROM job_posts WHERE source_url = ? ORDER BY first_seen_at ASC LIMIT 1", (evidence.source_url,)).fetchone()
             if existing is not None:
+                job_id = existing["id"]
+        if existing is None and identity:
+            # Only attach to a single unambiguous legacy record. Never merge user records.
+            matches = [row for row in conn.execute(
+                "SELECT * FROM job_posts WHERE company_name_raw=? AND (external_job_id=? OR external_job_id IS NULL)",
+                (parsed.company_name_raw, identity[2]),
+            ) if official_identity(row["source_url"], parsed.company_name_raw) == identity]
+            if len(matches) == 1:
+                existing = matches[0]
                 job_id = existing["id"]
         if existing is None and not evidence.source_url:
             existing = conn.execute("SELECT * FROM job_posts WHERE content_hash = ? ORDER BY first_seen_at ASC LIMIT 1", (content_hash,)).fetchone()
@@ -73,7 +88,7 @@ def parse_evidence_as_job(evidence_id: str) -> JobPostResponse:
                 list_to_json(parsed.requirements),
                 list_to_json(parsed.nice_to_have),
                 list_to_json(parsed.skills),
-                evidence.source_url,
+                url,
                 job_id,
                 now,
                 now,
@@ -81,6 +96,13 @@ def parse_evidence_as_job(evidence_id: str) -> JobPostResponse:
                 content_hash,
             ),
         )
+        conn.execute("UPDATE job_posts SET detail_fetched_at=? WHERE id=?", (now, job_id))
+        if (existing is None or existing["content_hash"] != content_hash
+                or (url and listing_url(existing["source_url"] or "") != url)):
+            conn.execute("""UPDATE job_posts SET external_job_id=?, application_status='unchecked',
+                         verified_at=NULL, verification_reason=NULL, apply_url=NULL,
+                         detail_url=NULL, check_started_at=NULL WHERE id=?""",
+                         (vacancy_id(evidence.source_url), job_id))
         insert_job_version(conn, job_id, evidence_id, content_hash, parsed, now)
         conn.commit()
     finally:
@@ -90,7 +112,7 @@ def parse_evidence_as_job(evidence_id: str) -> JobPostResponse:
 
 def resolve_job_id(source_url: str | None, content_hash: str, title: str) -> str:
     if source_url:
-        return f"job_url_{short_hash(source_url)}"
+        return f"job_url_{short_hash(listing_url(source_url))}"
     return f"job_{short_hash(title + content_hash)}"
 
 
@@ -157,22 +179,41 @@ def insert_job_version(conn, job_id: str, evidence_id: str, content_hash: str, p
 
 def row_to_job(row) -> JobPostResponse:
     company_name = row["company_name_raw"] or extract_company_name(row["description"])
+    # Correct old parser output without rewriting the user's evidence or snapshots.
+    description = row["description"]
+    city = labelled_city(description)
+    facts = recruitment(row["title"], description, row["source_url"])
+    skills = [skill for skill in json.loads(row["skills_json"])
+              if skill not in SKILL_KEYWORDS or contains_term(description, skill)]
+    status = row["application_status"]
+    reason = row["verification_reason"]
+    if status == "verified" and not row["apply_url"]:
+        status, reason = "unchecked", "缺少申请入口，请重新核实"
+    if status == "verified" and not fresh(row["verified_at"]):
+        status, reason = "unchecked", "上次验证已超过 24 小时，请重新核实"
+    if status == "checking" and not fresh(row["check_started_at"], minutes=3):
+        status, reason = "unavailable", "上次检查中断，请重试"
     return JobPostResponse(
+        personal_status=row["personal_status"], personal_checked_at=row["personal_checked_at"],
+        application_status=status, verification_reason=reason, verified_at=row["verified_at"],
+        apply_url=row["apply_url"] if status == "verified" else None, detail_url=row["detail_url"],
+        external_job_id=row["external_job_id"] or vacancy_id(row["source_url"]),
         id=row["id"],
         evidence_item_id=row["evidence_item_id"],
         title=row["title"],
         company_name_raw=company_name,
-        location=row["location"],
-        city=row["city"],
+        location=city or row["location"],
+        city=city or row["city"],
         salary_text=row["salary_text"],
         education=row["education"],
         experience=row["experience"],
-        job_type=row["job_type"],
+        job_type=facts.label or (row["job_type"] if row["job_type"] not in ("实习", "实习生") else None),
+        candidate_channel=facts.channel, employment_type=facts.employment, type_evidence=facts.evidence,
         description=row["description"],
         duties=json.loads(row["duties_json"]),
         requirements=json.loads(row["requirements_json"]),
         nice_to_have=json.loads(row["nice_to_have_json"]),
-        skills=json.loads(row["skills_json"]),
+        skills=skills,
         source_url=row["source_url"],
         posted_at=row["posted_at"],
         status=row["status"],
@@ -194,30 +235,29 @@ def row_to_job_version(row) -> JobPostVersionResponse:
     )
 
 
+def status_group(status: str) -> str:
+    if status in {"closed", "broken"}:
+        return "invalid"
+    return status if status in {"verified", "login_required"} else "pending"
+
+
 def list_jobs(
-    limit: int = 100,
+    limit: int | None = 100,
     query: str | None = None,
     company: str | None = None,
     city: str | None = None,
     skill: str | None = None,
     review_status: str | None = None,
     sort: str = "first_seen_desc",
+    offset: int = 0,
+    application_status: str | None = None,
 ) -> list[JobPostResponse]:
     where = []
     params: list[object] = []
-    if query:
-        where.append("(title LIKE ? OR description LIKE ? OR requirements_json LIKE ?)")
-        pattern = f"%{query}%"
-        params.extend([pattern, pattern, pattern])
+    terms = list(dict.fromkeys((query or "").split()))
     if company:
-        where.append("company_name_raw LIKE ?")
-        params.append(f"%{company}%")
-    if city:
-        where.append("(city LIKE ? OR location LIKE ?)")
-        params.extend([f"%{city}%", f"%{city}%"])
-    if skill:
-        where.append("skills_json LIKE ?")
-        params.append(f"%{skill}%")
+        where.append("instr(lower(company_name_raw), lower(?)) > 0")
+        params.append(company)
     if review_status:
         where.append("review_status=?")
         params.append(review_status)
@@ -230,11 +270,31 @@ def list_jobs(
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
     conn = get_connection()
     try:
-        rows = conn.execute(
-            f"SELECT * FROM job_posts {where_sql} ORDER BY {order_by} LIMIT ?",
-            (*params, limit),
-        ).fetchall()
-        return [row_to_job(row) for row in rows]
+        sql = f"SELECT * FROM job_posts {where_sql} ORDER BY {order_by}, id"
+        if not terms and not city and not skill and not application_status:
+            rows = conn.execute(sql + " LIMIT ? OFFSET ?", (*params, limit if limit is not None else -1, offset))
+            return [row_to_job(row) for row in rows]
+        rows = conn.execute(sql, params)
+        results = []
+        for row in rows:
+            job = row_to_job(row)
+            if application_status:
+                if application_status not in {job.application_status, status_group(job.application_status)}:
+                    continue
+            if city and city not in (job.city or job.location or ""):
+                continue
+            if skill and not any(contains_term(value, skill) for value in job.skills):
+                continue
+            if terms:
+                body = f"{job.company_name_raw or ''} {job.city or ''} {job.description}"
+                if not all(title_matches_role(job.title, term) or contains_term(body, term) for term in terms):
+                    continue
+            results.append(job)
+            if limit is not None and len(results) >= offset + limit and sort != "relevance":
+                break
+        if sort == "relevance" and terms:
+            results.sort(key=lambda job: sum(title_matches_role(job.title, term) for term in terms), reverse=True)
+        return results[offset:offset + limit if limit is not None else None]
     finally:
         conn.close()
 

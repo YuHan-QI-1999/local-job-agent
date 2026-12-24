@@ -1,0 +1,12 @@
+{
+  "read_only_tools": [
+    "list_directions",
+    "recommend_jobs",
+    "search_jobs",
+    "job_detail",
+    "search_interviews"
+  ],
+  "verified_recommendations": 0,
+  "login_candidates": 17,
+  "positive_control": "AI/ML Engineer for Manufacturing Large Model"
+}

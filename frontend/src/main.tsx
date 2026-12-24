@@ -1,4 +1,5 @@
-﻿import React, { useEffect, useMemo, useState } from "react";
+﻿import ApplicationLinks, { ApplicationLinkData } from "./components/ApplicationLinks";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 import { AppShell, type AppView } from "./components/AppShell";
@@ -32,7 +33,7 @@ type StructuredEvidenceImportResponse = {
   errors: string[];
 };
 
-type JobPost = {
+type JobPost = ApplicationLinkData & {
   id: string;
   evidence_item_id: string;
   title: string;
@@ -210,6 +211,7 @@ type SearchResult = {
   retriever: string;
   low_confidence: boolean;
   citations: {
+    chunk_id: string;
     evidence_item_id: string;
     title: string;
     source_url?: string | null;
@@ -456,7 +458,7 @@ type JobRecommendation = {
   freshness: { status: string; label: string; days_old?: number | null };
   duplicate: { possible: boolean; related_job_ids: string[]; reason?: string | null };
 };
-type RecommendationSummary = { direction_matched_count: number; exclusion_counts: Record<string, number> };
+type RecommendationSummary = { current_count?: number; qualified_count?: number; status_counts?: Record<string, number>; empty_reason?: string | null; stale_items?: JobRecommendation[]; direction_matched_count: number; exclusion_counts: Record<string, number> };
 
 type SearchTermPreview = { target_id: string; search_mode: string; core_roles: string[]; accepted_aliases: string[]; keywords: string[]; exclude_keywords: string[]; platform_queries: string[]; public_queries: string[]; queries: string[] };
 
@@ -548,6 +550,12 @@ function withParams(path: string, params: Record<string, string | number | null 
   return query ? `${path}?${query}` : path;
 }
 
+function searchJobLibrary(query: string, city: string, ignored: boolean, offset: number, limit: number, status: string, targetId?: string) {
+  return api<{ items: JobPost[]; has_more: boolean }>(withParams("/jobs", {
+    q: query, city, target_id: targetId, application_status: status, review_status: ignored ? "ignored" : status ? "inbox" : "", sort: "relevance", offset, limit,
+  }));
+}
+
 const connectorCopy: Record<string, { label: string; description: string; fix?: string }> = {
   manual_text: { label: "粘贴文本", description: "直接保存岗位描述、面经或个人笔记。" },
   url: { label: "普通网页", description: "从你提供的公开网页提取正文。" },
@@ -623,12 +631,14 @@ function App() {
   const [ragSettingsDraft, setRagSettingsDraft] = useState<RagStatus["settings"] | null>(null);
   const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
   const [sourceTypeWeights, setSourceTypeWeights] = useState<Record<string, number>>({});
+  const [interviewsOnly, setInterviewsOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResult, setSearchResult] = useState<SearchResult | null>(null);
   const [evidenceFilter, setEvidenceFilter] = useState({ q: "", item_type: "", source_type: "", min_credibility: "", sort: "created_desc" });
   const [jobFilter, setJobFilter] = useState({ q: "", company: "", city: "", skill: "", sort: "first_seen_desc" });
   const [tasks, setTasks] = useState<SearchTask[]>([]);
   const [searchTargets, setSearchTargets] = useState<JobSearchTarget[]>([]);
+  const activeDirectionRef = useRef("");
   const [activeDirectionId, setActiveDirectionId] = useState("");
   const [directionSuggestions, setDirectionSuggestions] = useState<DirectionSuggestion[]>([]);
   const [searchTermPreview, setSearchTermPreview] = useState<SearchTermPreview | null>(null);
@@ -733,7 +743,27 @@ function App() {
   const [platformConnector, setPlatformConnector] = useState("boss_browser");
   const [platformSearchUrl, setPlatformSearchUrl] = useState("");
 
+  async function checkApplicationLink(jobId: string, report: boolean, deferRefresh = false) {
+    const path = "/jobs/" + encodeURIComponent(jobId);
+    const action = report ? "/report-broken" : "/verify-application?force=true";
+    let result = await api<JobPost>(path + action, { method: "POST" });
+    for (let i = 0; result.application_status === "checking" && i < 90; i++) {
+      await new Promise(resolve => window.setTimeout(resolve, 1500));
+      result = await api<JobPost>(path);
+    }
+    if (!deferRefresh) await refresh();
+    return result;
+  }
+
+  async function confirmLink(jobId: string, status: string | null) {
+    await api<JobPost>("/jobs/" + encodeURIComponent(jobId) + "/personal-confirmation", {
+      method: "PUT", body: JSON.stringify({ status }),
+    });
+    await refresh();
+  }
+
   async function refresh(directionOverride?: string) {
+    const requestedDirection = activeDirectionRef.current;
     const [e, j, r, c, cp, ms, providers, rag, t, ir, pr, ar, mem, targets, companies, plans, browser, targetItems, runs, inbox, policies, pairingStatus] = await Promise.all([
       api<{ items: EvidenceItem[] }>(withParams("/evidence", evidenceFilter)),
       api<{ items: JobPost[] }>(withParams("/jobs", jobFilter)),
@@ -788,20 +818,23 @@ function App() {
     setActionInbox(inbox);
     setAutomationPolicies(policies);
     setBrowserPairingStatus(pairingStatus);
-    if (!activeDirectionId && targets[0]) {
+    if (!activeDirectionRef.current && !directionOverride && targets[0]) {
       const first = targets[0];
       setActiveDirectionId(first.id);
       applyDirectionDraft(first);
     }
-    const directionId = directionOverride || activeDirectionId || targets[0]?.id;
+    const directionId = directionOverride || activeDirectionRef.current || activeDirectionId || targets[0]?.id;
+    if (requestedDirection !== activeDirectionRef.current && directionOverride) return;
+    activeDirectionRef.current = directionId ?? "";
     if (directionId) {
       const [recommendationResult, previewResult] = await Promise.all([
-        api<{ items: JobRecommendation[]; learned_feedback_count: number; direction_matched_count: number; exclusion_counts: Record<string, number> }>(`/jobs/recommendations?target_id=${encodeURIComponent(directionId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
+        api<RecommendationSummary & { items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(directionId)}&review_status=inbox&include_stale=true${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
         api<SearchTermPreview>(`/search-agent/targets/${directionId}/search-preview`),
       ]);
+      if (activeDirectionRef.current !== directionId) return;
       setRecommendations(recommendationResult.items);
       setLearnedFeedbackCount(recommendationResult.learned_feedback_count);
-      setRecommendationSummary({ direction_matched_count: recommendationResult.direction_matched_count, exclusion_counts: recommendationResult.exclusion_counts });
+      setRecommendationSummary(recommendationResult);
       setSearchTermPreview(previewResult);
     } else {
       setRecommendations([]); setRecommendationSummary({ direction_matched_count: 0, exclusion_counts: {} }); setLearnedFeedbackCount(0); setSearchTermPreview(null);
@@ -1279,7 +1312,7 @@ function App() {
     setError("");
     const result = await api<SearchResult>("/rag/search", {
       method: "POST",
-      body: JSON.stringify({ query: searchQuery, limit: 5 }),
+      body: JSON.stringify({ query: searchQuery, limit: 5, interviews_only: interviewsOnly }),
     });
     setSearchResult(result);
   }
@@ -1424,6 +1457,7 @@ function App() {
         work_modes: splitValues(targetWorkModes), enabled: true,
       }),
       });
+      activeDirectionRef.current = saved.id;
       setActiveDirectionId(saved.id);
       setSearchTargets(previous => {
         const withoutSaved = previous.filter(item => item.id !== saved.id);
@@ -1439,16 +1473,18 @@ function App() {
   function selectDirection(targetId: string) {
     const target = searchTargets.find(item => item.id === targetId);
     if (!target) return;
+    activeDirectionRef.current = target.id;
     setActiveDirectionId(target.id);
     applyDirectionDraft(target);
     setDirectionSuggestions([]);
     Promise.all([
-      api<{ items: JobRecommendation[]; learned_feedback_count: number; direction_matched_count: number; exclusion_counts: Record<string, number> }>(`/jobs/recommendations?target_id=${encodeURIComponent(targetId)}&review_status=inbox${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
+      api<RecommendationSummary & { items: JobRecommendation[]; learned_feedback_count: number }>(`/jobs/recommendations?target_id=${encodeURIComponent(targetId)}&review_status=inbox&include_stale=true${selectedResume ? `&resume_id=${encodeURIComponent(selectedResume)}` : ""}`),
       api<SearchTermPreview>(`/search-agent/targets/${targetId}/search-preview`),
-    ]).then(([result, preview]) => { setRecommendations(result.items); setRecommendationSummary({ direction_matched_count: result.direction_matched_count, exclusion_counts: result.exclusion_counts }); setLearnedFeedbackCount(result.learned_feedback_count); setSearchTermPreview(preview); }).catch(err => setError(String(err)));
+    ]).then(([result, preview]) => { if (activeDirectionRef.current !== targetId) return; setRecommendations(result.items); setRecommendationSummary(result); setLearnedFeedbackCount(result.learned_feedback_count); setSearchTermPreview(preview); }).catch(err => setError(String(err)));
   }
 
   function newDirection() {
+    activeDirectionRef.current = "";
     setActiveDirectionId(""); setTargetName("新的求职方向"); setTargetPreferenceText(""); setTargetCompanyPreferences(""); setDirectionIntent(null); setTargetRoles(""); setTargetCities("");
     setTargetInclude(""); setTargetExclude(""); setTargetRoleAliases(""); setTargetLocked(""); setTargetSuggested("");
     setTargetSalaryMin(""); setTargetSalaryMax(""); setTargetExperience(""); setTargetEducation("");
@@ -1535,7 +1571,7 @@ function App() {
         method: "POST",
         body: JSON.stringify({
           target_id: targetId, resume_id: selectedResume || null,
-          max_companies: 35, jobs_per_company: 100,
+          max_companies: 50, jobs_per_company: 100,
           search_base_url: searchBaseUrl || null, execute_immediately: true,
         }),
       });
@@ -1572,7 +1608,7 @@ function App() {
     setJobsClearing(true); setError("");
     try {
       await api<{ deleted_jobs: number }>("/jobs", { method: "DELETE" });
-      setSelectedJob(""); setRecommendations([]); setTargetWorkspace(null); setReport(null); setPrepReport(null);
+      setSelectedJob(""); setRecommendations([]); setRecommendationSummary({ direction_matched_count: 0, exclusion_counts: {} }); setTargetWorkspace(null); setReport(null); setPrepReport(null);
       await refresh();
       await refreshOperationalState();
     } finally { setJobsClearing(false); }
@@ -1951,7 +1987,8 @@ function App() {
   const pendingResumeFacts = currentResumeAnalysis?.resume.facts.filter(item => item.status === "inferred") || [];
   const reviewedResumeFacts = currentResumeAnalysis?.resume.facts.filter(item => item.status !== "inferred")
     .sort((left, right) => Number(right.status === "confirmed") - Number(left.status === "confirmed")) || [];
-  const applicationContextJob = jobs.find(item => item.id === (selectedApplication?.job_post_id || selectedJob));
+  const contextJobId = selectedApplication?.job_post_id || selectedJob;
+  const applicationContextJob = jobs.find(item => item.id === contextJobId) || targetJobs.find(item => item.job_post_id === contextJobId)?.job;
   const applicationContextResume = resumes.find(item => item.id === (selectedApplication?.resume_id || selectedResume));
   const applicationTargetJobs = targetJobs.filter((target, index, all) => all.findIndex(item => item.job_post_id === target.job_post_id) === index);
   const applicationStage = selectedApplication?.status || applicationStatus;
@@ -2043,7 +2080,7 @@ function App() {
         onNavigateResume={() => navigate("resume")}
       />}
 
-      {activeView === "targets" && <TargetJobsPage
+      {activeView === "targets" && <TargetJobsPage onConfirm={confirmLink} onCheck={checkApplicationLink}
         targets={targetJobs}
         resumes={resumes}
         activeId={activeTargetId}
@@ -2202,8 +2239,9 @@ function App() {
         ))}
       </section>}
 
-      {activeView === "search" && searchMode !== "import" && <JobDiscoveryPage
+      {activeView === "search" && searchMode !== "import" && <JobDiscoveryPage key={activeDirectionId} runs={dailyRuns} onBatchDone={() => refresh()} onConfirm={confirmLink} onCheck={checkApplicationLink}
         jobs={jobs}
+        searchLibrary={searchJobLibrary}
         recommendations={recommendations}
         recommendationSummary={recommendationSummary}
         learnedFeedbackCount={learnedFeedbackCount}
@@ -2388,7 +2426,7 @@ function App() {
       {activeView === "apply" && <div className="application-page page-enter">
         <header className="application-handoff">
           <div><span className="eyebrow">求职进度</span><h1>{applicationContextJob?.title || "选择一个重点岗位"}</h1><p>{[applicationContextJob?.company_name_raw, applicationContextJob?.city, applicationContextResume?.name].filter(Boolean).join(" · ") || "这里仅显示你主动加入重点岗位的机会。"}</p></div>
-          {applicationContextJob?.source_url && <a className="source-pill" href={applicationContextJob.source_url} target="_blank" rel="noreferrer">核对原岗位 ↗</a>}
+          {applicationContextJob && <ApplicationLinks job={applicationContextJob} onConfirm={confirmLink} onCheck={checkApplicationLink} />}
         </header>
         <section className="application-job-picker"><header><strong>正在推进</strong><button className="text-button" onClick={() => navigate("targets")}>管理重点岗位</button></header>{applicationTargetJobs.length ? <div>{applicationTargetJobs.map(target => <button className={target.job_post_id === selectedJob ? "active" : ""} key={target.id} onClick={() => selectApplicationJob(target.job_post_id).catch((err) => setError(String(err)))}><span>{target.job.company_name_raw || "公司待确认"}</span><strong>{target.job.title}</strong><small>{target.job.city || "地点待确认"} · {targetStatusLabel(target.status)}</small></button>)}</div> : <div className="application-job-picker-empty"><span>还没有重点岗位</span><button onClick={() => navigate("search")}>去岗位推荐选择</button></div>}</section>
         {applicationContextJob && <div className="application-track" aria-label="投递推进阶段">
@@ -2401,7 +2439,7 @@ function App() {
             <label>
               阶段
               <select value={applicationStatus} onChange={(e: any) => setApplicationStatus(e.target.value)}>
-                <option value="draft">准备材料</option><option value="ready">可以投递</option><option value="applied">已投递</option><option value="written_test">笔试中</option><option value="interview">面试中</option><option value="offer">已获 Offer</option><option value="rejected">未通过</option><option value="withdrawn">已放弃</option>
+                <option value="draft">准备材料</option><option value="ready">材料就绪</option><option value="applied">已投递</option><option value="written_test">笔试中</option><option value="interview">面试中</option><option value="offer">已获 Offer</option><option value="rejected">未通过</option><option value="withdrawn">已放弃</option>
               </select>
             </label>
             <label className="wide-field">
@@ -2456,7 +2494,7 @@ function App() {
                 <button className="secondary-button" onClick={() => generateResumeOptimization().catch((err) => setError(String(err)))}>
                   生成简历优化建议
                 </button>
-                {selectedApplication.source_url && (
+                {!applicationContextJob && selectedApplication.source_url && (
                   <a className="link-button" href={selectedApplication.source_url} target="_blank" rel="noreferrer">
                     打开原岗位
                   </a>
@@ -2589,6 +2627,16 @@ function App() {
             问题或关键词
             <input value={searchQuery} onChange={(e: any) => setSearchQuery(e.target.value)} placeholder="Redis MySQL 面试风险" />
           </label>
+          <label>
+            检索范围
+            <select value={interviewsOnly ? "interviews" : "all"} onChange={event => {
+              setInterviewsOnly(event.target.value === "interviews");
+              setSearchResult(null);
+            }}>
+              <option value="all">全部资料（沿用检索设置）</option>
+              <option value="interviews">仅已导入面经（本地关键词检索）</option>
+            </select>
+          </label>
           <button onClick={() => searchEvidence().catch((err) => setError(String(err)))} disabled={!searchQuery.trim()}>
             检索本地证据
           </button>
@@ -2596,7 +2644,7 @@ function App() {
             <div className="search-result">
               <pre>{searchResult.answer}</pre>
               {searchResult.citations.map((citation) => (
-                <article key={citation.evidence_item_id + citation.score} className="item">
+                <article key={citation.chunk_id} className="item">
                   <h3>{citation.title}</h3>
                   <p>score: {citation.score} · credibility: {citation.credibility}</p>
                   {citation.source_url && <a href={citation.source_url} target="_blank" rel="noreferrer">Source link</a>}
@@ -2974,13 +3022,13 @@ function applicationStageRank(status: string) {
 
 function applicationStageName(status: string) {
   return ({
-    draft: "准备材料", ready: "可以投递", applied: "已投递",
+    draft: "准备材料", ready: "材料就绪", applied: "已投递",
     written_test: "笔试", interview: "面试", offer: "Offer",
   } as Record<string, string>)[status] || status;
 }
 
 function targetStatusLabel(status: string) {
-  return ({ considering: "考虑中", preparing: "准备中", ready: "可以投递", applied: "已投递", interviewing: "面试中", offer: "已获 Offer", rejected: "已结束", archived: "已归档" } as Record<string, string>)[status] || status;
+  return ({ considering: "考虑中", preparing: "准备中", ready: "材料就绪", applied: "已投递", interviewing: "面试中", offer: "已获 Offer", rejected: "已结束", archived: "已归档" } as Record<string, string>)[status] || status;
 }
 
 function factTypeLabel(value: string) {

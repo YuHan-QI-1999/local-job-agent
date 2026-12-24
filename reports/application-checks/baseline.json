@@ -1,0 +1,27 @@
+{
+  "target": "AI应用与测试开发",
+  "companies": [
+    "字节跳动",
+    "腾讯",
+    "阿里巴巴",
+    "蚂蚁集团",
+    "百度",
+    "美团",
+    "京东",
+    "拼多多"
+  ],
+  "runs": [
+    [
+      "https://www.unitree.com/cn/position/",
+      []
+    ],
+    [
+      "https://united-imaging.zhiye.com/campus/jobs",
+      []
+    ],
+    [
+      "https://careers.midea.com/schoolOut",
+      []
+    ]
+  ]
+}

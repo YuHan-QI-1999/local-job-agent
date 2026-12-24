@@ -4,7 +4,7 @@ class CompanyOfficialAdapter extends globalThis.LocalJobAdapterBase {
       "company_official",
       [
         /\/(?:position|positions|job|jobs|post|posts|vacancy|recruit)[\/_-]?(?:detail)?\/([A-Za-z0-9_-]{4,})/i,
-        /[?&](?:jobId|job_id|postId|positionId|jobUnionId)=([A-Za-z0-9_-]{4,})/i
+        /[?&](?:jobAdId|jobId|job_id|postId|positionId|jobUnionId)=([A-Za-z0-9_-]{4,})/i
       ],
       [
         'a[href*="position"]', 'a[href*="/job"]', 'a[href*="post"]',
@@ -26,6 +26,16 @@ class CompanyOfficialAdapter extends globalThis.LocalJobAdapterBase {
     );
   }
 
+  acceptsHost(host) {
+    const tenants = {
+      "www.agibot.com.cn": "agirobot.jobs.feishu.cn",
+      "www.united-imaging.com": "united-imaging.zhiye.com",
+      "www.xiaopeng.com": "xiaopeng.jobs.feishu.cn",
+      "www.mindray.com": "mindray.zhiye.com"
+    };
+    return super.acceptsHost(host) || tenants[location.hostname] === host;
+  }
+
   isDetailUrl(url = location.href) {
     if (super.isDetailUrl(url)) return true;
     try {
@@ -42,13 +52,13 @@ class CompanyOfficialAdapter extends globalThis.LocalJobAdapterBase {
     for (const anchor of document.querySelectorAll('a[href]')) {
       let url;
       try { url = new URL(anchor.href, location.href); } catch (_) { continue; }
-      if (url.hostname !== location.hostname || seen.has(url.href)) continue;
+      if (!this.acceptsHost(url.hostname) || seen.has(url.href)) continue;
       const card = anchor.closest("article,li,[class*='card'],[class*='item'],[class*='position'],[class*='job']") || anchor;
       const text = (card.textContent || anchor.textContent || "").replace(/\s+/g, " ").trim();
       const pathSignal = /(?:position|job|post|vacancy|recruit|detail)/i.test(`${url.pathname}${url.search}`);
       const titleSignal = /(?:开发|研发|工程师|实习|算法|测试|产品|运营|developer|engineer|intern)/i.test(text);
       if (!pathSignal || !titleSignal) continue;
-      url.hash = "";
+      url.href = this.sourceUrl(url.href);
       seen.add(url.href);
       candidates.push({
         url: url.href,

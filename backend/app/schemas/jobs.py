@@ -11,7 +11,23 @@ class JobReviewUpdate(BaseModel):
     target_id: str | None = None
 
 
+ApplicationStatus = Literal["unchecked", "checking", "verified", "login_required", "manual", "closed", "broken", "unavailable"]
+
+
+class PersonalConfirmation(BaseModel):
+    status: Literal["form_seen", "applied", "closed", "ineligible"] | None
+
+
 class JobPostResponse(BaseModel):
+    personal_status: str | None = None
+    personal_checked_at: str | None = None
+    match_reasons: list[str] = Field(default_factory=list)
+    detail_url: str | None = None
+    apply_url: str | None = None
+    external_job_id: str | None = None
+    application_status: ApplicationStatus = "unchecked"
+    verified_at: str | None = None
+    verification_reason: str | None = None
     id: str
     evidence_item_id: str
     title: str
@@ -22,6 +38,9 @@ class JobPostResponse(BaseModel):
     education: str | None = None
     experience: str | None = None
     job_type: str | None = None
+    candidate_channel: str = "unknown"
+    employment_type: str | None = None
+    type_evidence: str | None = None
     description: str
     duties: list[str]
     requirements: list[str]
@@ -36,6 +55,7 @@ class JobPostResponse(BaseModel):
 
 
 class JobListResponse(BaseModel):
+    has_more: bool = False
     items: list[JobPostResponse]
 
 
@@ -90,6 +110,11 @@ class JobRecommendationResponse(BaseModel):
 
 class JobRecommendationListResponse(BaseModel):
     items: list[JobRecommendationResponse]
+    stale_items: list[JobRecommendationResponse] = Field(default_factory=list)
     learned_feedback_count: int = 0
     direction_matched_count: int = 0
+    qualified_count: int = 0
+    current_count: int = 0
+    status_counts: dict[str, int] = Field(default_factory=dict)
+    empty_reason: str | None = None
     exclusion_counts: dict[str, int] = Field(default_factory=dict)

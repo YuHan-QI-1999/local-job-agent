@@ -612,6 +612,11 @@ def init_db() -> None:
 
 def ensure_schema_migrations(conn) -> None:
     job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(job_posts)").fetchall()}
+    for name in ("detail_url", "apply_url", "external_job_id", "application_status", "verified_at",
+                 "verification_reason", "check_started_at", "detail_fetched_at", "personal_status", "personal_checked_at"):
+        if name not in job_columns:
+            default = " NOT NULL DEFAULT 'unchecked'" if name == "application_status" else ""
+            conn.execute(f"ALTER TABLE job_posts ADD COLUMN {name} TEXT{default}")
     if "review_status" not in job_columns:
         conn.execute("ALTER TABLE job_posts ADD COLUMN review_status TEXT NOT NULL DEFAULT 'inbox'")
     # Older dynamic-page extraction invented fragment URLs because the listing

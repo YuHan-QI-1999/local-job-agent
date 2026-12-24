@@ -1,0 +1,96 @@
+{
+  "status": "completed",
+  "steps": [
+    {
+      "company": "智元机器人",
+      "status": "completed",
+      "count": 4
+    },
+    {
+      "company": "联影医疗",
+      "status": "completed",
+      "count": 1
+    },
+    {
+      "company": "蔚来",
+      "status": "completed",
+      "count": 8
+    },
+    {
+      "company": "它石智航",
+      "status": "completed",
+      "count": 2
+    },
+    {
+      "company": "小鹏汽车",
+      "status": "completed",
+      "count": 5
+    },
+    {
+      "company": "迈瑞医疗",
+      "status": "completed",
+      "count": 0
+    },
+    {
+      "company": "巨鲨医疗",
+      "status": "completed",
+      "count": 0
+    },
+    {
+      "company": "联宝科技",
+      "status": "completed",
+      "count": 0
+    },
+    {
+      "company": "自变量机器人",
+      "status": "completed",
+      "count": 1
+    },
+    {
+      "company": "原力灵机",
+      "status": "completed",
+      "count": 0
+    },
+    {
+      "company": "新芯股份",
+      "status": "completed",
+      "count": 0
+    },
+    {
+      "company": "仙工智能",
+      "status": "completed",
+      "count": 1
+    },
+    {
+      "company": "零一汽车",
+      "status": "completed",
+      "count": 0
+    }
+  ],
+  "unique": 22,
+  "jobs": [
+    "https://seer-group.jobs.feishu.cn/campus/position/7673022079054973190/detail",
+    "https://x2-robot.jobs.feishu.cn/912130/position/7696444912476850474/detail",
+    "https://xiaopeng.jobs.feishu.cn/campus/position/7695752833673185563/detail",
+    "https://xiaopeng.jobs.feishu.cn/campus/position/7666022611709937961/detail",
+    "https://xiaopeng.jobs.feishu.cn/campus/position/7666022189175605547/detail",
+    "https://xiaopeng.jobs.feishu.cn/campus/position/7699031439945615654/detail",
+    "https://xiaopeng.jobs.feishu.cn/campus/position/7694221963875633418/detail",
+    "https://nio.jobs.feishu.cn/intern/position/7717173964321163530/detail",
+    "https://nio.jobs.feishu.cn/intern/position/7722311662091405606/detail",
+    "https://nio.jobs.feishu.cn/intern/position/7708660405036796179/detail",
+    "https://nio.jobs.feishu.cn/intern/position/7721635564818532646/detail",
+    "https://nio.jobs.feishu.cn/intern/position/7698217561842846002/detail",
+    "https://nio.jobs.feishu.cn/intern/position/7720584892131674395/detail",
+    "https://agirobot.jobs.feishu.cn/internrecruitment/position/7719893120444352795/detail",
+    "https://nio.jobs.feishu.cn/intern/position/7644860417601259818/detail",
+    "https://agirobot.jobs.feishu.cn/internrecruitment/position/7516799224757405964/detail",
+    "https://nio.jobs.feishu.cn/intern/position/7708718163755682057/detail",
+    "https://agirobot.jobs.feishu.cn/internrecruitment/position/7717187636632471834/detail",
+    "https://tarsrobot.jobs.feishu.cn/021343/position/7708594992965552438/detail",
+    "https://agirobot.jobs.feishu.cn/internrecruitment/position/7519099315870484746/detail",
+    "https://tarsrobot.jobs.feishu.cn/021343/position/7652338984634648873/detail",
+    "https://united-imaging.zhiye.com/campus/detail?jobAdId=1df07401-cdd8-467a-b8eb-6a56614e64c9"
+  ],
+  "pending": 21
+}

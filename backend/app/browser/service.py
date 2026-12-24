@@ -542,6 +542,9 @@ def _validate_platform_url(platform: str, url: str, query: dict | None = None) -
     domains = PLATFORM_DOMAINS[platform]
     if platform == "company_official":
         career_host = (urllib.parse.urlparse(str((query or {}).get("career_url") or "")).hostname or "").lower()
+        from app.search_agent.industries import ENTRY_HOSTS, PORTAL_COMPANY
+        if parsed.scheme == "https" and hostname in PORTAL_COMPANY and ENTRY_HOSTS.get(career_host) == PORTAL_COMPANY[hostname]:
+            return
         domains = tuple(filter(None, [career_host, *((query or {}).get("allowed_domains") or [])]))
     if parsed.scheme not in {"http", "https"} or not domains or not any(
         hostname == domain or hostname.endswith(f".{domain}") for domain in domains
